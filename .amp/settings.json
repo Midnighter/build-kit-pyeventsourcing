@@ -1,0 +1,7 @@
+{
+  "amp.mcpServers": {
+    "enola": {
+      "command": "enola"
+    }
+  }
+}

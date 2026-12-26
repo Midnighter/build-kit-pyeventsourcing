@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runs each time an orb starts, including from a reused snapshot, and whenever
+# it wakes. Amp waits at most 10 seconds, so this only fast-forwards
+# pyeventsourcing and re-indexes it when it moved.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+pyeventsourcing="$(dirname "$repo_root")/pyeventsourcing"
+
+# Setup has not run yet, or it failed before cloning.
+[ -d "$pyeventsourcing/.git" ] || exit 0
+
+before="$(git -C "$pyeventsourcing" rev-parse HEAD)"
+# A network blip or local commits must not fail the orb start, so warn and keep
+# the current checkout.
+if ! { timeout 5 git -C "$pyeventsourcing" fetch --quiet origin \
+    && git -C "$pyeventsourcing" merge --quiet --ff-only '@{u}'; }; then
+  echo "resume: could not fast-forward pyeventsourcing; keeping ${before:0:8}" >&2
+fi
+
+if [ "$(git -C "$pyeventsourcing" rev-parse HEAD)" != "$before" ]; then
+  if "$HOME/.local/bin/enola" --generate "$pyeventsourcing" >/tmp/enola-resume.log 2>&1; then
+    echo "resume: updated and re-indexed pyeventsourcing"
+  else
+    echo "resume: updated pyeventsourcing but indexing failed; see /tmp/enola-resume.log" >&2
+  fi
+fi
