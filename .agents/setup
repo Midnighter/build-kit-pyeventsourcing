@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Prepares an Amp orb: installs enola and hatch, puts pyeventsourcing and two
-# fresh Eventmodelers demos (the CLI's blank build kit and this repository's kit)
-# next to this repository, and indexes all four.
+# Prepares an Amp orb: installs enola, hatch, and Claude Code, puts
+# pyeventsourcing and two fresh Eventmodelers demos (the CLI's blank build kit
+# and this repository's kit) next to this repository, and indexes all four.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,6 +56,14 @@ if ! command -v hatch >/dev/null; then
   uv tool install hatch
 fi
 hatch --version
+
+step "Installing Claude Code"
+# The build loop runs `claude`; it authenticates with CLAUDE_CODE_OAUTH_TOKEN or
+# ANTHROPIC_API_KEY from the orb's environment.
+if ! command -v claude >/dev/null; then
+  curl -fsSL https://claude.ai/install.sh | bash
+fi
+claude --version
 
 step "Cloning pyeventsourcing into $pyeventsourcing"
 if [ ! -d "$pyeventsourcing/.git" ]; then
