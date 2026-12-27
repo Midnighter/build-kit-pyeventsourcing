@@ -8,27 +8,29 @@ Real-time Claude agent + skill kit for the [Eventmodelers](https://eventmodelers
 
 ```
 Board (Eventmodelers)
-  │  slice status → "Planned"
+  │  slice changes
   ▼
-Realtime Agent  ──────────────────► tasks.json
-  │  listens on Supabase channel         │
-  │  writes task on slice:changed        │
-  ▼                                      ▼
-ralph loop ◄────────────────── Phase 1: load slice
-  │  checks tasks.json every 3s          reads task → runs /connect + /load-slice
-  │                                      fetches slice definition to .slices/
-  │                                      removes task from tasks.json
-  │
+Realtime agent
+  │  keeps .build-kit/.slices/ up to date
+  │  queues other changes as tasks ("Planned" goes to step 3)
   ▼
-Phase 2: build slice
-  checks .slices/**/index.json for status "Planned"
-  → sets status "InProgress" on board
-  → runs /build-state-change, /build-state-view, or /build-automation
-  → runs quality checks (build + test)
-  → commits, merges to main
-  → sets status "Done" on board
-  → waits for the next slice
+ralph loop, each iteration:
+  1. settles claims left over from an interrupted build
+  2. runs the oldest queued task (prompt.md)
+  3. claims the first "Planned" slice → "InProgress"
+     and builds it (backend-prompt.md)
+     → runs /build-state-change, /build-state-view, or /build-automation
+     → runs the slice checks
+     → commits, merges to main
+     → records the outcome with `slice-status`
+  4. settles the claim
+     ├─ outcome recorded → pushes it to the board
+     └─ no outcome       → discards the attempt, back to "Planned"
 ```
+
+The loop takes slices from the current context first. Five failed attempts in a row mark a slice `Blocked`. If you move a slice on the board while it is being built, your status stays.
+
+Discarding an attempt removes its uncommitted changes and new `feature/*` branches. Commits already on the starting branch stay, and nothing is discarded if you had uncommitted changes when the build started.
 
 ---
 
@@ -45,4 +47,17 @@ You can then run the realtime and build agent with the following command:
 ```sh
 npx @eventmodelers/cli run
 ```
+
+### Try it without a board
+
+`--demo` adds a shopping cart model with 16 `Planned` slices. If the installer asks for credentials, choose *Skip for now*, then run the loop with `--local`, which never contacts the board:
+
+```sh
+npx @eventmodelers/cli init --stack pyeventsourcing --git https://github.com/Midnighter/build-kit-pyeventsourcing --demo
+npx @eventmodelers/cli run --local
+```
+
+### Hand over to a UI kit
+
+With `--handover`, state change and state view slices publish their API contract to the board and end at `Waiting` instead of `Done`, ready for a UI build kit. Pass it to `init` to save it for the project, or to `run` for that run only.
 
