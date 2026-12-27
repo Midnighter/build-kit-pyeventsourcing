@@ -45,8 +45,8 @@ class {SliceName}View(Slice):
         # `{ProjectName}App.do(slice_instance)` calls `.execute()` with no arguments.
         self._entity_id = entity_id
         self.found = False
-        self.field1 = ""
-        self.field2 = 0
+        self.first_field = ""
+        self.second_field = 0
 
     def _tags(self) -> list[str]:
         # Consistency boundary keyed by the entity this view reads.
@@ -60,11 +60,11 @@ class {SliceName}View(Slice):
         return Selector(types=[{EventName}], tags=self._tags())
 
     @event({EventName})
-    def _(self, field1: str, field2: int) -> None:
+    def _(self, first_field: str, second_field: int) -> None:
         # Project the event onto attributes read by the route.
         self.found = True
-        self.field1 = field1
-        self.field2 = field2
+        self.first_field = first_field
+        self.second_field = second_field
 
     def execute(self) -> None:
         """Read-only view: no command to run, no event to emit."""
@@ -98,9 +98,9 @@ File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName
 ```python
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 
+from snake_case({ProjectName}).api import ApiModel
 from snake_case({ProjectName}).application import {ProjectName}App, get_application
 from snake_case({ProjectName}).auth import require_dog_owner_self  # the slice's actor rule
 from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import {SliceName}View
@@ -116,12 +116,12 @@ from snake_case({ProjectName}).view import (
 router = APIRouter(tags=["dogs"])  # the entity, pluralised — see SKILL.md step 5
 
 
-class {SliceName}Response(BaseModel):
+class {SliceName}Response(ApiModel):
     """Response body for the {SliceName} query."""
 
     dog_id: str
-    field1: str
-    field2: int
+    first_field: str
+    second_field: int
 
 
 # The router tag above, and the path and the id parameter below, are the *worked
@@ -129,7 +129,7 @@ class {SliceName}Response(BaseModel):
 # tokens — substitute the entity and situation you settled on in `SKILL.md` →
 # *Addressing the view*.
 @router.get(
-    "/dogs/{dog_id}/profile",
+    "/dogs/{dogId}/profile",
     # Omit this line only if the board draws no actor for this slice —
     # see `SKILL.md` → *The actor rule*.
     dependencies=[Depends(require_dog_owner_self)],
@@ -138,7 +138,7 @@ class {SliceName}Response(BaseModel):
     responses={**VIEW_RESPONSES, status.HTTP_404_NOT_FOUND: NOT_FOUND_RESPONSE},
 )
 async def snake_case({SliceName})(
-    dog_id: str,
+    dog_id: Annotated[str, Path(alias="dogId")],
     response: Response,
     app: Annotated[{ProjectName}App, Depends(get_application)],
     position_at_least: PositionAtLeast = None,
@@ -158,8 +158,8 @@ async def snake_case({SliceName})(
     response.headers.update(view_headers(position))
     return {SliceName}Response(
         dog_id=dog_id,
-        field1=view.field1,
-        field2=view.field2,
+        first_field=view.first_field,
+        second_field=view.second_field,
     )
 ```
 
@@ -173,7 +173,8 @@ Notes on the template:
 - **All three responses carry the position.** The injected `response: Response` covers the 200 only — its headers are discarded when the handler raises or returns a `Response` of its own, which is why the 404 passes `headers=` to `HTTPException` and `too_early()` builds its own. `view_headers()` also emits `Cache-Control: no-store`; that is required, not tidiness (`.build-kit/CLAUDE.md` → *View positions*).
 - **`response_model=` must stay explicit on the decorator.** The return annotation is a union with `Response`, which FastAPI cannot derive a schema from, so the success schema has to be declared — the same reason command routes declare it. The view class is a `Slice`, not a `BaseModel`: map its attributes onto a Pydantic response model explicitly.
 - **The router carries no `prefix`; the full path goes on the decorator.** One greppable path string per slice and no path parameter hidden in a prefix. The slice name lives on in `operation_id=`, which is what links the endpoint back to the slice in the generated spec; `tags=` groups the endpoint by entity instead, and is deliberately shared with other slices.
-- **The path parameter takes the entity's own name** (`dog_id`), not a generic `entity_id`. The internal `{SliceName}View(entity_id=…)` keyword is unaffected — that is the projection's own interface, not the public one.
+- **The path parameter takes the entity's own name** as `slice.json` writes it (`dogId`), not a generic `entityId`; the handler argument stays `dog_id` through `Path(alias="dogId")`, and the `require_*` dependency declares the same alias. The internal `{SliceName}View(entity_id=…)` keyword is unaffected — that is the projection's own interface, not the public one.
+- **The response body is camelCase on the wire.** `{SliceName}Response` subclasses `ApiModel`, so `dog_id` and `first_field` are sent as `dogId` and `firstField` (`.build-kit/CLAUDE.md` → *API names*).
 - **Regenerate the spec once the route is wired in** (Step 7; `.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*), then stage `docs/openapi.json` with the rest of the slice.
 
 The FastAPI/Pydantic house rules this template follows (`Annotated[…, Depends(…)]`, `EM101` message variables, runtime imports for Pydantic field types) are in `.build-kit/CLAUDE.md`. Status codes follow the *Error mapping* table in `SKILL.md`.
@@ -194,9 +195,10 @@ it is — it guards the whole response, not the lookup, so it has nothing to do
 with whether a 404 exists.
 
 The address follows the tags, as always: a list scoped to a parent entity nests
-under it (`GET /organisations/{organisation_id}/licences`), while a list with no
+under it (`GET /organisations/{organisationId}/licences`), while a list with no
 single parent goes to the root and takes query parameters
-(`GET /available-stays?from=…&to=…`).
+(`GET /available-stays?from=…&to=…`), each camelCase one declared with
+`Query(alias=…)`.
 
 ---
 
@@ -228,14 +230,14 @@ def _view() -> {SliceName}View:
 def test_snake_case({SliceName})_projects_snake_case({EventName})() -> None:
     """Happy path: replaying {EventName} populates the view's fields."""
     prior = TaggedEvent(
-        decision={EventName}(field1="a", field2=1),
+        decision={EventName}(first_field="a", second_field=1),
         tags=_TAGS,
     )
     view = _view()
     given(prior).when(view)
     assert view.found is True
-    assert view.field1 == "a"
-    assert view.field2 == 1
+    assert view.first_field == "a"
+    assert view.second_field == 1
 
 
 def test_snake_case({SliceName})_reports_not_found_when_no_events() -> None:
@@ -258,7 +260,8 @@ File: `tests/integration/snake_case({Context})/test_snake_case({SliceName}).py`
 
 These prove the FastAPI route wires the projection correctly and returns the
 right status codes and bodies. They belong in `tests/integration/` — a separate
-test env from acceptance tests.
+test env from acceptance tests. **Send and assert camelCase keys**, as a client
+would.
 
 **Use the shared `client` fixture from `tests/integration/conftest.py`** — do not
 build a local `FastAPI()` and do not register any `dependency_overrides`. That
@@ -289,7 +292,7 @@ To exercise the happy path you need events in the store. **Seed them as raw
 @pytest.fixture
 def prior_thing(dcb_app: {ProjectName}App, entity_id: str, tags: list[str]) -> {EventName}:
     """Seed the fact this view projects."""
-    decision = {EventName}(field1="a", field2=1)
+    decision = {EventName}(first_field="a", second_field=1)
     dcb_app.events.append(events=[TaggedEvent(decision=decision, tags=tags)])
     return decision
 
@@ -297,7 +300,14 @@ def prior_thing(dcb_app: {ProjectName}App, entity_id: str, tags: list[str]) -> {
 def test_snake_case({SliceName})_returns_projected_state(
     client: TestClient, prior_thing: {EventName}, entity_id: str,
 ) -> None:
-    ...
+    """The response carries the projected state under its camelCase names."""
+    response = client.get(f"/dogs/{entity_id}/profile")
+    assert response.status_code == 200
+    assert response.json() == {
+        "dogId": entity_id,
+        "firstField": prior_thing.first_field,
+        "secondField": prior_thing.second_field,
+    }
 ```
 
 The rules:
@@ -431,6 +441,7 @@ docs/
     openapi.json                                          # REGENERATED, not hand-written
 src/snake_case({ProjectName})/
     main.py                                               # EDITED, not created — one import + one include_router line
+    api.py                                                # SHARED RUNTIME — verified in Step 0; ApiModel, the base of the response model
     metadata.py                                           # SHARED RUNTIME — verified in Step 0; this slice type adds nothing to it
     telemetry.py                                          # SHARED RUNTIME — verified in Step 0; this slice type adds nothing to it
     application.py                                        # SHARED RUNTIME — verified in Step 0; NOT edited by a slice

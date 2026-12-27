@@ -40,6 +40,7 @@ A slice is built *on* the shared runtime; it never carries a copy of it. Before 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
+| `api.py` | ditto — every response model subclasses its `ApiModel` |
 | `command.py` | ditto — a view slice stays on plain `Slice`, but `do()` imports it |
 | `metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md` |
 | `telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
@@ -105,19 +106,21 @@ Apply these transforms mechanically; do not introduce new placeholder tokens.
 
 This applies to **both** approaches. Work the URL out before writing the route; the full rule and its table live in `.build-kit/CLAUDE.md` → *API addressing*.
 
-A view is addressed by **the situation the reader is looking at**, never by the projection that produces it. `/view-dog-profile/{entity_id}` names a build artefact and forces the client to know how the read model was implemented; `/dogs/{dog_id}/profile` names what they asked for.
+A view is addressed by **the situation the reader is looking at**, never by the projection that produces it. `/view-dog-profile/{entityId}` names a build artefact and forces the client to know how the read model was implemented; `/dogs/{dogId}/profile` names what they asked for.
 
-1. **Take the entity from the boundary tags** — the decision you make in *Consistency boundary tags* below. `tags=[f"dog:{dog_id}"]` gives `/dogs/{dog_id}`. Pluralise the tag kind and kebab-case it.
+1. **Take the entity from the boundary tags** — the decision you make in *Consistency boundary tags* below. `tags=[f"dog:{dog_id}"]` gives `/dogs/{dogId}`. Pluralise the tag kind and kebab-case it.
 2. **Name the situation**, not the slice: `profile`, `itinerary`, `upcoming-arrivals`, `cancellation-context`. Strip the `View`/`Get`/`List` verb — it is carried by the HTTP method.
 3. **Collection and search views** have no single entity to nest under. They live at the root and take query parameters: `GET /available-stays?from=…&to=…&guests=2`. A globally-scoped view (`tags=[]`) is addressed the same way.
 
+Path and query parameters are named as `slice.json` names them, and the handler declares each camelCase one with `Path(alias=…)` or `Query(alias=…)` — `.build-kit/CLAUDE.md` → *API names*.
+
 ```
-ViewDogProfile     + tags=[f"dog:{dog_id}"]    ->  GET /dogs/{dog_id}/profile
-ViewHostArrivals   + tags=[f"host:{host_id}"]  ->  GET /hosts/{host_id}/upcoming-arrivals
+ViewDogProfile     + tags=[f"dog:{dog_id}"]    ->  GET /dogs/{dogId}/profile
+ViewHostArrivals   + tags=[f"host:{host_id}"]  ->  GET /hosts/{hostId}/upcoming-arrivals
 SearchAvailableStays (no single entity)        ->  GET /available-stays?from=…&to=…
 ```
 
-4. **Check the path is free — and that nothing already registered can match it.** `grep` it in `docs/openapi.json` — the committed spec is the source of truth for what already exists (`.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*). Two views over the same entity are fine and expected (`/dogs/{dog_id}/profile` and `/dogs/{dog_id}/history`); two views on the *same path* are a bug. A literal segment where an existing path has a parameter is a subtler bug: `GET /dogs/strays` never reaches its own handler once `GET /dogs/{dog_id}` is registered ahead of it, and the spec shows both paths quite happily. Keep collection views at the root — `GET /stray-dogs` — rather than depending on registration order (`.build-kit/CLAUDE.md` → *Never let a literal segment sit where a path parameter could match it*).
+4. **Check the path is free — and that nothing already registered can match it.** `grep` it in `docs/openapi.json` — the committed spec is the source of truth for what already exists (`.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*). Two views over the same entity are fine and expected (`/dogs/{dogId}/profile` and `/dogs/{dogId}/history`); two views on the *same path* are a bug. A literal segment where an existing path has a parameter is a subtler bug: `GET /dogs/strays` never reaches its own handler once `GET /dogs/{dogId}` is registered ahead of it, and the spec shows both paths quite happily. Keep collection views at the root — `GET /stray-dogs` — rather than depending on registration order (`.build-kit/CLAUDE.md` → *Never let a literal segment sit where a path parameter could match it*).
 
 5. **Tag the router with the entity, not the slice** — `tags=["dogs"]`, the same pluralised kebab-case kind you took from the boundary tags in step 1. That is what groups this view with every command and every other view over the same entity in `/docs`; a per-slice tag renders a flat list of one-endpoint sections. A collection view has no entity in its path but still has one as its **subject** — `GET /course-catalogue` is tagged `courses`, not `course-catalogue`. Reuse the exact spelling an existing slice already uses for that entity — `grep '"tags"' docs/openapi.json` — or the two render as separate groups.
 
@@ -140,9 +143,10 @@ from eventsourcing.pydantic import Decision
 class {EventName}(Decision):
     """{one-line description of what this event means}."""
 
-    field1: str
-    field2: int
-    # data fields from slice.json — use snake_case even if slice.json uses camelCase
+    first_field: str
+    second_field: int
+    # data fields from slice.json — use snake_case even if slice.json uses camelCase.
+    # No aliases: an event is stored data, not the public API.
 ```
 
 > The template omits the copyright header and module docstring for brevity. Every real file needs them — commit the result and let pre-commit surface anything you missed (see `.build-kit/CLAUDE.md`).
@@ -212,7 +216,7 @@ writing the route.
 
 A read rule is the one most easily left out, because an open `GET` breaks nothing visible —
 it only shows the wrong person somebody else's data, quietly and for as long as the route
-exists. Where the view is addressed by a subject's own id (`/students/{student_id}/...`),
+exists. Where the view is addressed by a subject's own id (`/students/{studentId}/...`),
 the rule is almost always **ownership**: the id in the path must equal the one the caller's
 token names.
 

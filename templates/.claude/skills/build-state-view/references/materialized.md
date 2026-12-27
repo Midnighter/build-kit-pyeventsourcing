@@ -157,8 +157,8 @@ from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
 class {EntryName}:
     """A single entry projected into the {SliceName} view."""
 
-    field1: str
-    field2: int
+    first_field: str
+    second_field: int
 
 
 class {SliceName}View(TrackingRecorder):
@@ -226,10 +226,14 @@ class {SliceName}Projection(Projection[{SliceName}View, TaggedEvent[Decision]]):
     ) -> None:
         """Dispatch on decision type and update the view, or just track the position."""
         match envelope.decision:
-            case {EventName}(field1=field1, field2=field2, entity_id=entity_id):
+            case {EventName}(
+                first_field=first_field,
+                second_field=second_field,
+                entity_id=entity_id,
+            ):
                 self.view.add_entry(
                     entity_id,
-                    {EntryName}(field1=field1, field2=field2),
+                    {EntryName}(first_field=first_field, second_field=second_field),
                     tracking,
                 )
             case _:
@@ -328,7 +332,7 @@ class Postgres{SliceName}View(PostgresTrackingRecorder, {SliceName}View):
         self.sql_create_statements.append(
             SQL(
                 "CREATE TABLE IF NOT EXISTS {0}.{1} ("
-                "entity_id text, field1 text, field2 bigint)",
+                "entity_id text, first_field text, second_field bigint)",
             ).format(
                 Identifier(self.datastore.schema),
                 Identifier(self.entries_table_name),
@@ -339,7 +343,9 @@ class Postgres{SliceName}View(PostgresTrackingRecorder, {SliceName}View):
         """Return the entries for `entity_id`, or None if none were ever recorded."""
         with self.datastore.transaction(commit=False) as curs:
             curs.execute(
-                SQL("SELECT field1, field2 FROM {0}.{1} WHERE entity_id=%s").format(
+                SQL(
+                    "SELECT first_field, second_field FROM {0}.{1} WHERE entity_id=%s",
+                ).format(
                     Identifier(self.datastore.schema),
                     Identifier(self.entries_table_name),
                 ),
@@ -349,7 +355,11 @@ class Postgres{SliceName}View(PostgresTrackingRecorder, {SliceName}View):
         if not rows:
             return None
         return [
-            {EntryName}(field1=row["field1"], field2=row["field2"]) for row in rows
+            {EntryName}(
+                first_field=row["first_field"],
+                second_field=row["second_field"],
+            )
+            for row in rows
         ]
 
     def add_entry(
@@ -366,7 +376,7 @@ class Postgres{SliceName}View(PostgresTrackingRecorder, {SliceName}View):
                     Identifier(self.datastore.schema),
                     Identifier(self.entries_table_name),
                 ),
-                (entity_id, entry.field1, entry.field2),
+                (entity_id, entry.first_field, entry.second_field),
             )
 
     def close(self) -> None:
@@ -519,9 +529,9 @@ could be left pointing at a dead one. The view is the stable object.
 ```python
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 
+from snake_case({ProjectName}).api import ApiModel
 from snake_case({ProjectName}).auth import require_dog_owner_self  # the slice's actor rule
 from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import (
     {SliceName}View,
@@ -544,11 +554,11 @@ def get_snake_case({SliceName})_view(request: Request) -> {SliceName}View:
     return request.state.snake_case({SliceName})_view
 
 
-class {EntryName}Response(BaseModel):
+class {EntryName}Response(ApiModel):
     """A single entry in the {SliceName} response."""
 
-    field1: str
-    field2: int
+    first_field: str
+    second_field: int
 
 
 # The router tag above, and the path and the id parameter below, are the *worked
@@ -556,7 +566,7 @@ class {EntryName}Response(BaseModel):
 # tokens — substitute the entity and situation you settled on in `SKILL.md` →
 # *Addressing the view*.
 @router.get(
-    "/dogs/{dog_id}/profile",
+    "/dogs/{dogId}/profile",
     # Omit this line only if the board draws no actor for this slice —
     # see `SKILL.md` → *The actor rule*.
     dependencies=[Depends(require_dog_owner_self)],
@@ -565,7 +575,7 @@ class {EntryName}Response(BaseModel):
     responses={**VIEW_RESPONSES, status.HTTP_404_NOT_FOUND: NOT_FOUND_RESPONSE},
 )
 async def snake_case({SliceName})(
-    dog_id: str,
+    dog_id: Annotated[str, Path(alias="dogId")],
     response: Response,
     view: Annotated[{SliceName}View, Depends(get_snake_case({SliceName})_view)],
     position_at_least: PositionAtLeast = None,
@@ -584,7 +594,10 @@ async def snake_case({SliceName})(
         )
     response.headers.update(view_headers(position))
     return [
-        {EntryName}Response(field1=entry.field1, field2=entry.field2)
+        {EntryName}Response(
+            first_field=entry.first_field,
+            second_field=entry.second_field,
+        )
         for entry in entries
     ]
 ```
@@ -601,9 +614,14 @@ Notes on the template:
   instead, and is deliberately shared with other slices. Regenerate it with
   regenerate the spec once the router is wired in (Step 7; `.build-kit/CLAUDE.md`
   → *The OpenAPI spec is the source of truth*).
-- **The path parameter takes the entity's own name** (`dog_id`), not a generic
-  `entity_id`. The view's internal `get_entries(...)` interface is unaffected —
-  that is the projection's own API, not the public one.
+- **The path parameter takes the entity's own name** as `slice.json` writes it
+  (`dogId`), not a generic `entityId`; the handler argument stays `dog_id` through
+  `Path(alias="dogId")`, and the `require_*` dependency declares the same alias.
+  The view's internal `get_entries(...)` interface is unaffected — that is the
+  projection's own API, not the public one.
+- **The response body is camelCase on the wire.** `{EntryName}Response`
+  subclasses `ApiModel`, so `first_field` is sent as `firstField`
+  (`.build-kit/CLAUDE.md` → *API names*).
 - **`request.state`, never `request.app.state`.** The latter is a `State()` built
   in `Starlette.__init__` that never receives lifespan state, so reading from it
   raises `AttributeError` at request time (see `.build-kit/CLAUDE.md` → *Application
@@ -685,11 +703,13 @@ def test_snake_case({SliceName})_projects_snake_case({EventName})() -> None:
     """Happy path: processing {EventName} adds an entry to the view."""
     projection, view = _projection()
     envelope = TaggedEvent(
-        decision={EventName}(entity_id=_ENTITY_ID, field1="a", field2=1),
+        decision={EventName}(entity_id=_ENTITY_ID, first_field="a", second_field=1),
         tags=[f"{{entity_kind}}:{_ENTITY_ID}"],
     )
     projection.process_event(envelope, Tracking("upstream", 1))
-    assert view.get_entries(_ENTITY_ID) == [{EntryName}(field1="a", field2=1)]
+    assert view.get_entries(_ENTITY_ID) == [
+        {EntryName}(first_field="a", second_field=1),
+    ]
 
 
 def test_snake_case({SliceName})_reports_absent_when_no_events() -> None:
@@ -727,7 +747,7 @@ File: `tests/integration/snake_case({Context})/test_snake_case({SliceName}).py`
 
 These prove the FastAPI route, the lifespan-started runner, and the write path
 work together end-to-end, including waiting for the background thread to catch
-up.
+up. **Send and assert camelCase keys**, as a client would.
 
 **Use the real `create_app()` via the shared `client` fixture** in
 `tests/integration/conftest.py` — never a local `FastAPI()` (see `.build-kit/CLAUDE.md` →
@@ -778,7 +798,7 @@ def prior_thing(
     dcb_app: {ProjectName}App, view: {SliceName}View, entity_id: str,
 ) -> {EventName}:
     """Seed the fact this view projects, and wait for it to be projected."""
-    decision = {EventName}(entity_id=entity_id, field1="a", field2=1)
+    decision = {EventName}(entity_id=entity_id, first_field="a", second_field=1)
     position = dcb_app.events.append(
         events=[
             TaggedEvent(decision=decision, tags=[f"{{entity_kind}}:{entity_id}"]),
@@ -805,7 +825,10 @@ def test_snake_case({SliceName})_returns_projected_entries(
     response = client.get(f"/dogs/{entity_id}/profile")
     assert response.status_code == 200
     assert response.json() == [
-        {"field1": prior_thing.field1, "field2": prior_thing.field2},
+        {
+            "firstField": prior_thing.first_field,
+            "secondField": prior_thing.second_field,
+        },
     ]
 
 
@@ -817,7 +840,11 @@ def test_snake_case({SliceName})_isolates_other_entities(
     position = dcb_app.events.append(
         events=[
             TaggedEvent(
-                decision={EventName}(entity_id="entity-2", field1="b", field2=2),
+                decision={EventName}(
+                    entity_id="entity-2",
+                    first_field="b",
+                    second_field=2,
+                ),
                 tags=["{{entity_kind}}:entity-2"],
             ),
         ],
@@ -829,7 +856,10 @@ def test_snake_case({SliceName})_isolates_other_entities(
     )
     response = client.get(f"/dogs/{entity_id}/profile")
     assert response.json() == [
-        {"field1": prior_thing.field1, "field2": prior_thing.field2},
+        {
+            "firstField": prior_thing.first_field,
+            "secondField": prior_thing.second_field,
+        },
     ]
 ```
 
@@ -940,7 +970,7 @@ Unlike the other approaches, this one *does* touch its `lifespan`, because the
 view has to be built and its runner started with the app.
 
 **This is an edit to an existing file, never a replacement.** `main.py` was
-written at *First-time project setup* (`.build-kit/CLAUDE.md` → step 6) and every
+written at *First-time project setup* (`.build-kit/CLAUDE.md` → step 9) and every
 later slice has added a router line to it. Pasting the block below over that file
 deletes work — most damagingly `create_app()` itself, which the integration
 suite imports, and the telemetry wiring, which nothing would report as missing.
@@ -1007,7 +1037,7 @@ def create_app() -> FastAPI:
 ```
 
 If this is the project's first projection, the lifespan being upgraded is the
-`with {ProjectName}App() as dcb_app:` form from step 6. Move
+`with {ProjectName}App() as dcb_app:` form from step 9. Move
 `instrument_recorder(dcb_app)` along with it, to immediately after
 `stack.enter_context(...)` — same principle, same reason. Dropping it is silent:
 no test fails, no route breaks, the event store simply stops being traced.
@@ -1167,6 +1197,7 @@ docs/
     openapi.json                                          # REGENERATED, not hand-written
 src/snake_case({ProjectName})/
     main.py                                               # EDITED, not created — router, view, supervisor registration, health.py's router
+    api.py                                                # SHARED RUNTIME — verified in Step 0; ApiModel, the base of the response model
     health.py                                             # SHARED RUNTIME — /livez + /readyz; create ONLY if this slice registers the project's first supervisor
     projection.py                                         # SHARED RUNTIME — SharedAppProjectionRunner + ProjectionSupervisor (create ONLY if absent; never per-slice)
     metadata.py                                           # SHARED RUNTIME — verified in Step 0; never written per-slice

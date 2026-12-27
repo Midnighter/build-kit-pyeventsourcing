@@ -36,6 +36,7 @@ A slice is built *on* the shared runtime; it never carries a copy of it. Before 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
+| `api.py` | ditto — every request model subclasses its `ApiModel` |
 | `command.py` | ditto — this slice type subclasses its `CommandSlice` |
 | `metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md` |
 | `telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
@@ -106,9 +107,10 @@ from eventsourcing.pydantic import Decision
 class {EventName}(Decision):
     """{one-line description of what this event means}."""
 
-    field1: str
-    field2: int
-    # data fields from slice.json — use snake_case even if slice.json uses camelCase
+    first_field: str
+    second_field: int
+    # data fields from slice.json — use snake_case even if slice.json uses camelCase.
+    # No aliases: an event is stored data, not the public API.
 ```
 
 > The template omits the copyright header and module docstring for brevity. Every real file needs them — commit the result and let pre-commit surface anything you missed (see `.build-kit/CLAUDE.md`).
@@ -150,17 +152,17 @@ from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
 class {SliceName}Slice(CommandSlice):
     """DCB slice that processes the {SliceName} command."""
 
-    def __init__(self, field1: str, field2: int) -> None:
+    def __init__(self, first_field: str, second_field: int) -> None:
         # Command arguments live on self — `execute()` takes no args because
         # `DcbApplication.do(slice_instance)` calls `.execute()` with no arguments.
         self.processed = False
-        self._field1 = field1
-        self._field2 = field2
+        self._first_field = first_field
+        self._second_field = second_field
 
     def _tags(self) -> list[str]:
         # Consistency boundary keyed by the entity this command mutates.
-        # Replace `field1` with whatever id from slice.json identifies the entity.
-        return [f"{{entity_kind}}:{self._field1}"]
+        # Replace `first_field` with whatever id from slice.json identifies the entity.
+        return [f"{{entity_kind}}:{self._first_field}"]
 
     def consistency_boundary(self) -> Selector:
         """Return the selector that defines this slice's consistency boundary."""
@@ -182,8 +184,8 @@ class {SliceName}Slice(CommandSlice):
         self.trigger_event(
             {EventName},
             self._tags(),
-            field1=self._field1,
-            field2=self._field2,
+            first_field=self._first_field,
+            second_field=self._second_field,
         )
 ```
 
@@ -212,18 +214,18 @@ File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName
 
 ### Choose the address first
 
-The URL names the **business intention** in the domain's own words, not the slice. Every command path has the shape `POST /{entities}[/{entity_id}]/{action}` — entity collection, the id when the entity already exists, and an active verb last. Work it out before writing the module; the full rule and its table live in `.build-kit/CLAUDE.md` → *API addressing*. In short:
+The URL names the **business intention** in the domain's own words, not the slice. Every command path has the shape `POST /{entities}[/{entityId}]/{action}` — entity collection, the id when the entity already exists, and an active verb last. Work it out before writing the module; the full rule and its table live in `.build-kit/CLAUDE.md` → *API addressing*. In short:
 
-1. **Take the entity from `_tags()`** — the decision you already made in Step 3. `tags=[f"licence:{licence_id}"]` gives `/licences/{licence_id}`. Pluralise the tag kind and kebab-case it. A path whose entity disagrees with the boundary tag is a bug.
-2. **Keep the command's verb, drop the noun the path already carries, add the object if there is one.** `AdminCancelLicence` under `/licences/{licence_id}/` → `cancel`; `ChangeCourseCapacity` under `/courses/{course_id}/` → `change-capacity`; `SubscribeStudent` under `/students/{student_id}/` → `subscribe-to-course`. Imperative verb — never a gerund (`cancelling`) and never a noun-phrase resource (`cancellation-requests`). Keep a qualifier that disambiguates: `admin-cancel` when a `CustomerCancelLicence` also exists.
+1. **Take the entity from `_tags()`** — the decision you already made in Step 3. `tags=[f"licence:{licence_id}"]` gives `/licences/{licenceId}`. Pluralise the tag kind and kebab-case it. A path whose entity disagrees with the boundary tag is a bug.
+2. **Keep the command's verb, drop the noun the path already carries, add the object if there is one.** `AdminCancelLicence` under `/licences/{licenceId}/` → `cancel`; `ChangeCourseCapacity` under `/courses/{courseId}/` → `change-capacity`; `SubscribeStudent` under `/students/{studentId}/` → `subscribe-to-course`. Imperative verb — never a gerund (`cancelling`) and never a noun-phrase resource (`cancellation-requests`). Keep a qualifier that disambiguates: `admin-cancel` when a `CustomerCancelLicence` also exists.
 3. **Commands that create their own entity** have no id to nest under, but still sit under the collection: `POST /users/register`. The id stays in the **body** even when the client supplies it — an id for a thing that does not exist yet is not an address. Same shape for a genuinely global boundary (`tags=[]`), using the command's subject as the collection.
 
 ```
 AdminCancelLicence + tags=[f"licence:{licence_id}"]
-    -> POST /licences/{licence_id}/cancel
+    -> POST /licences/{licenceId}/cancel
 
 RegisterUser (creates the entity)
-    -> POST /users/register        body: {user_id, ...}
+    -> POST /users/register        body: {userId, ...}
 ```
 
 **Before applying any of the above, check whether this slice is a webhook ingress — it takes a different shape entirely.** It is one whenever the slice exists to record something an *external* system has already done, which on the board looks like an external event feeding an automation, with the domain's real command downstream of that automation rather than on this route. Read the board, not the slice name — an `ExternalRegisterX` slice reads like a command while the element crossing the wire is the event `X Registered`. If that is the shape:
@@ -238,7 +240,7 @@ external "Dog Registered" -> automation -> the domain's own command
 - **Status** — `202 Accepted`, not 201. See the template notes below.
 - **Request model** — name it for the payload it carries (`DogRegisteredWebhook`), not for a command (`RegisterDogRequest`).
 
-4. **Check the path is free.** `grep` it in `docs/openapi.json` — the committed spec is the source of truth for what already exists (`.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*). A collision means a different action verb, or a mis-identified entity. Also check that your path's parameters cannot **shadow** an existing literal path (`/courses/{course_id}` would swallow `/courses/catalogue`) — the spec shows both happily, so this one is yours to catch. On the very first slice the file does not exist yet; that is expected.
+4. **Check the path is free.** `grep` it in `docs/openapi.json` — the committed spec is the source of truth for what already exists (`.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*). A collision means a different action verb, or a mis-identified entity. Also check that your path's parameters cannot **shadow** an existing literal path (`/courses/{courseId}` would swallow `/courses/catalogue`) — the spec shows both happily, so this one is yours to catch. On the very first slice the file does not exist yet; that is expected.
 5. **Tag the router with the entity, not the slice** — `tags=["licences"]`, the same pluralised kebab-case kind you took from `_tags()` in step 1. That is what groups this command with every other endpoint over the same entity in `/docs`; a per-slice tag renders a flat list of one-endpoint sections. For a command that creates its own entity the tag is the entity being created: `POST /users/register` is tagged `users`. A webhook ingress is the exception — it is tagged `webhooks`, per step 3. Reuse the exact spelling an existing slice already uses for that entity — `grep '"tags"' docs/openapi.json` — or the two render as separate groups. The slice name is carried by `operation_id`, never by the tag.
 
 ### Then choose the actor rule
@@ -263,9 +265,9 @@ a defect the happy-path tests cannot see.
 from datetime import date  # runtime import — Pydantic model field type
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 
+from snake_case({ProjectName}).api import ApiModel
 from snake_case({ProjectName}).application import {ProjectName}App, get_application
 from snake_case({ProjectName}).auth import require_licence_manager  # the slice's actor rule
 from snake_case({ProjectName}).command import CommandResponse
@@ -274,11 +276,11 @@ from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).sli
 router = APIRouter(tags=["licences"])  # the entity, pluralised — see step 5 above
 
 
-class {SliceName}Request(BaseModel):
+class {SliceName}Request(ApiModel):
     """Request body for the {SliceName} command."""
 
     # The entity id is NOT a field here — it is the path parameter below.
-    field2: int
+    second_field: int
 
 
 # The router tag above, and the path, the id parameter and the id kwarg below,
@@ -287,7 +289,7 @@ class {SliceName}Request(BaseModel):
 # entity and action you settled on above. Everything else in this template is
 # verbatim.
 @router.post(
-    "/licences/{licence_id}/cancel",
+    "/licences/{licenceId}/cancel",
     # Omit this line only if the board draws no actor for this slice.
     dependencies=[Depends(require_licence_manager)],
     status_code=status.HTTP_201_CREATED,
@@ -298,7 +300,7 @@ class {SliceName}Request(BaseModel):
     },
 )
 async def snake_case({SliceName})(
-    licence_id: str,
+    licence_id: Annotated[str, Path(alias="licenceId")],
     body: {SliceName}Request,
     app: Annotated[{ProjectName}App, Depends(get_application)],
 ) -> CommandResponse | Response:
@@ -323,6 +325,7 @@ Notes on the template:
 - **A slice must never define its own application, nor its own dependency factory.** `get_application` is the single dependency; it reads the process-wide `{ProjectName}App` off `request.state` (Step 7 and `.build-kit/CLAUDE.md`).
 - **The router carries no `prefix`; the full path goes on the decorator.** One greppable path string per slice, no path parameter hidden in a prefix, and no trailing-slash wart. The slice name lives on in `operation_id=`, which is what links the endpoint back to the slice in the generated spec; `tags=` groups the endpoint by entity instead, and is deliberately shared with other slices.
 - **The entity id is a path parameter and must not also be a body field.** It reaches the slice as an explicit keyword argument next to `**body.model_dump()`. A command with no entity to nest under (`POST /users/register`, or any webhook ingress) keeps every field in the body and drops the path parameter.
+- **The API is camelCase, the code is not** (`.build-kit/CLAUDE.md` → *API names*). The path and `Path(alias=…)` carry the `slice.json` name of the id; `{SliceName}Request` subclasses `ApiModel`, so `second_field` arrives as `secondField`; and `body.model_dump()` hands the slice `second_field` again. The `require_*` dependency declares the same `Path` alias.
 - **Regenerate the spec once the route exists** (`.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*), then stage `docs/openapi.json` with the rest of the slice. The pre-commit hook will do it for you if you forget, but it will fail the commit doing so.
 - `do()` takes an **instance** of the slice, not the class, and internally calls `slice.execute()` — do NOT call `.execute()` yourself.
 - **A command slice subclasses `CommandSlice`, never `Slice` directly.** That base is what carries `outcome` — the ids of the events the command recorded and the position they were appended at. The library's `do()` discards both (`save()`'s return value is dropped, and `collect_events()` drains `new_decisions`), so `{ProjectName}App.do()` overrides it to capture them. A slice left on bare `Slice` still works but reports an empty outcome, and its route then answers 204 for every successful command.
@@ -360,19 +363,19 @@ from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
 
 # Reuse the same values for the entity id: the tag on `given()` events must
 # fall inside the slice's consistency boundary or `when()` will not see them.
-_FIELD1 = "value"
-_TAGS = [f"{{entity_kind}}:{_FIELD1}"]
+_FIRST_FIELD = "value"
+_TAGS = [f"{{entity_kind}}:{_FIRST_FIELD}"]
 
 
 def _slice() -> {SliceName}Slice:
-    return {SliceName}Slice(field1=_FIELD1, field2=1)
+    return {SliceName}Slice(first_field=_FIRST_FIELD, second_field=1)
 
 
 def test_snake_case({SliceName})_emits_snake_case({EventName})() -> None:
     """Happy path: the command emits {EventName} tagged for its entity."""
     given().when(_slice()).then(
         TaggedEvent(
-            decision={EventName}(field1=_FIELD1, field2=1),
+            decision={EventName}(first_field=_FIRST_FIELD, second_field=1),
             tags=_TAGS,
         ),
     )
@@ -381,7 +384,7 @@ def test_snake_case({SliceName})_emits_snake_case({EventName})() -> None:
 def test_snake_case({SliceName})_raises_when_already_processed() -> None:
     """Invariant: cannot process the same entity twice."""
     prior = TaggedEvent(
-        decision={EventName}(field1=_FIELD1, field2=1),
+        decision={EventName}(first_field=_FIRST_FIELD, second_field=1),
         tags=_TAGS,
     )
     with pytest.raises(ValueError, match="already_processed"):
@@ -399,7 +402,7 @@ def test_snake_case({SliceName})_raises_when_already_processed() -> None:
 
 File: `tests/integration/snake_case({Context})/test_snake_case({SliceName}).py`
 
-These prove the FastAPI route wires the slice correctly and returns the right status codes and bodies. They belong in `tests/integration/` — a separate test env from acceptance tests.
+These prove the FastAPI route wires the slice correctly and returns the right status codes and bodies. They belong in `tests/integration/` — a separate test env from acceptance tests. **Send and assert camelCase keys**, as a client would.
 
 **Use the shared `client` fixture from `tests/integration/conftest.py`** — do not build a local `FastAPI()` and do not register any `dependency_overrides`. That fixture wraps the real `create_app()` in a `with TestClient(...)` block, so each test runs the lifespan and gets its own freshly-constructed `{ProjectName}App` over its own in-memory store. Testing the real app is also the second line of defence against two slices claiming the same path — the first being the spec you grepped in Step 4.
 
@@ -408,26 +411,27 @@ from fastapi.testclient import TestClient
 
 
 def test_snake_case({SliceName})_returns_201(client: TestClient) -> None:
-    """A valid request returns HTTP 201."""
+    """A valid request returns HTTP 201 and the command's outcome."""
     response = client.post(
-        "/licences/lic_123/admin-cancel",
-        json={"field2": 1},
+        "/licences/lic_123/cancel",
+        json={"secondField": 1},
     )
     assert response.status_code == 201
+    assert set(response.json()) == {"eventIds", "position"}
 
 
 def test_snake_case({SliceName})_twice_returns_422(client: TestClient) -> None:
     """Repeating the command returns HTTP 422 with the domain error message."""
-    path = "/licences/lic_123/admin-cancel"
-    client.post(path, json={"field2": 1})
-    response = client.post(path, json={"field2": 1})
+    path = "/licences/lic_123/cancel"
+    client.post(path, json={"secondField": 1})
+    response = client.post(path, json={"secondField": 1})
     assert response.status_code == 422
     assert response.json()["detail"] == "already_processed"
 
 
 def test_snake_case({SliceName})_missing_field_returns_422(client: TestClient) -> None:
     """A request missing a required field returns HTTP 422 (Pydantic validation)."""
-    response = client.post("/licences/lic_123/admin-cancel", json={})
+    response = client.post("/licences/lic_123/cancel", json={})
     assert response.status_code == 422
 ```
 
@@ -443,7 +447,7 @@ If the route under test needs events that another slice would normally have prod
 @pytest.fixture
 def prior_thing(dcb_app: {ProjectName}App, entity_id: UUID, tags: list[str]) -> {EventName}:
     """Seed the fact this command depends on."""
-    decision = {EventName}(field1=..., field2=...)
+    decision = {EventName}(first_field=..., second_field=...)
     dcb_app.events.append(events=[TaggedEvent(decision=decision, tags=tags)])
     return decision
 
@@ -512,6 +516,7 @@ docs/
     openapi.json                                          # REGENERATED, not hand-written
 src/snake_case({ProjectName})/
     main.py                                               # EDITED, not created — one import + one include_router line
+    api.py                                                # SHARED RUNTIME — verified in Step 0; never written per-slice
     command.py                                            # SHARED RUNTIME — verified in Step 0; never written per-slice
     metadata.py                                           # SHARED RUNTIME — verified in Step 0; never written per-slice
     telemetry.py                                          # SHARED RUNTIME — verified in Step 0; never written per-slice
