@@ -1,6 +1,13 @@
 repos:
   - repo: local
     hooks:
+      - id: build-kit-commit-scope
+        name: Build kit commit scope
+        entry: sh -c 'test -f .build-kit/lib/check-commit-scope.cjs || exit 0; node .build-kit/lib/check-commit-scope.cjs --staged'
+        language: system
+        pass_filenames: false
+        always_run: true
+
       - id: hatch-style-code
         name: Hatch style code
         entry: hatch run style:code

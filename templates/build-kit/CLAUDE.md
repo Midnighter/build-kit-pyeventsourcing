@@ -16,6 +16,8 @@ Placeholders below follow the build skills: `{ProjectName}` is `[project] name` 
 
 ## Pre-commit compliance rules
 
+**A slice commit holds one slice and nothing else.** The `build-kit-commit-scope` hook checks every commit that touches a slice folder (`src/{package}/{context}/{slice}/`): no file outside that slice, its tests and the shared files the skills edit; no change to `pyproject.toml`, the lock files or the shared runtime; and an acceptance test per specification. When it rejects a file as out of scope, unstage it and commit it separately. Missing shared runtime goes first, as a `chore:`, and a command slice an automation has to build goes first too, as its own commit. `npx @eventmodelers/cli run-checks` runs the same checks before you stage.
+
 Every new Python module must satisfy these before it can be committed:
 
 - **Copyright header** on line 1: `# Copyright {YYYY} {ProjectAuthor}` (ruff `CPY001`), where `{ProjectAuthor}` is the `name` from `[project] authors` in `pyproject.toml` — copy the exact spelling already used by existing modules.
