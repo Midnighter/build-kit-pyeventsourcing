@@ -143,6 +143,7 @@ All environments inheriting from the default also inherit the configuration valu
 here.
 """
 type = "pip-compile"
+python = "3.14"
 lock-filename = "requirements/requirements-{env_name}.txt"
 pip-compile-constraint = "dev"
 pip-compile-hashes = true
