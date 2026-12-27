@@ -65,15 +65,18 @@ DCB application:
 > and a durable view paired with a non-durable event store buys nothing. POPO
 > and Postgres are the two supported options.
 
-You do not choose the backend by importing a different class at the call site.
-`create_view()` (Step 3) builds the view through
+**The backend is chosen per view, by environment.** No code changes to move a
+view: `create_view()` (Step 3) builds it through
 `InfrastructureFactory.construct(...).tracking_recorder(view_class)`, and the
 factory is resolved from the **`PERSISTENCE_MODULE` environment variable**. So:
 
-- The `view_class` you pass to `create_view()` must subclass the concrete
-  recorder matching the configured factory — a `POPOFactory` asserts
-  `issubclass(view_class, POPOTrackingRecorder)`, `PostgresFactory` asserts
-  `PostgresTrackingRecorder`. Passing the wrong pair fails at startup.
+- The view class must subclass the concrete recorder matching the configured
+  factory — a `POPOFactory` asserts `issubclass(view_class, POPOTrackingRecorder)`,
+  `PostgresFactory` asserts `PostgresTrackingRecorder`. That is why
+  `create_view()` picks the class from `_VIEW_CLASSES` with the same lookup the
+  factory makes, and fails with a message naming the variable to set when the
+  module has no implementation, instead of tripping the factory's bare
+  `assert`.
 - The environment is **name-scoped to `Projection.name`**. `Environment.get`
   tries `{NAME.upper()}_{KEY}` before the bare `{KEY}`, so
   `upper_snake_case({SliceName})_PERSISTENCE_MODULE` configures *this view* without
@@ -82,6 +85,10 @@ factory is resolved from the **`PERSISTENCE_MODULE` environment variable**. So:
 - **`env` here scopes the view only.** The runner no longer constructs an
   application, so the write side's `PERSISTENCE_MODULE` is configured once where
   `{ProjectName}App` is created in `main.py` — not through this `env`.
+
+Unset, every view is in memory. A deployment moves one view by setting its
+prefixed variable, as the `compose.yaml` app service does for each view with a
+Postgres implementation, while the others stay in memory.
 
 Default to **POPO only** unless the slice definition asks for durability. Write
 the Postgres implementation only when it is actually deployed — an unused
@@ -138,6 +145,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from eventsourcing.domain import TaggedEvent
+from eventsourcing.errors import InfrastructureFactoryError
 from eventsourcing.persistence import (
     InfrastructureFactory,
     Tracking,
@@ -260,21 +268,45 @@ class {SliceName}Runner(SharedAppProjectionRunner):
         )
 
 
+# This view's implementations, by the persistence module that builds them.
+# Add an entry only together with the class it names.
+_VIEW_CLASSES: dict[str, type[{SliceName}View]] = {
+    "eventsourcing.popo": POPO{SliceName}View,
+}
+
+
 def create_view(
-    view_class: type[{SliceName}View] = POPO{SliceName}View,
+    view_class: type[{SliceName}View] | None = None,
     env: EnvType | None = None,
 ) -> {SliceName}View:
     """Build the {SliceName} materialized view.
 
     Call this exactly once per process: the route depends on the object it
-    returns, and the supervisor rebuilds runners over it. Defaults to the
-    in-memory view; pass `view_class` plus a matching `env` (see *Choosing the
-    view's backend*) to materialize into Postgres instead.
+    returns, and the supervisor rebuilds runners over it. With no
+    `view_class`, the implementation follows this view's persistence module
+    (see *Choosing the view's backend*), so each deployment picks it by
+    environment alone.
     """
     environment = Environment(
         {SliceName}Projection.name,
         {**os.environ, **(env or {})},
     )
+    if view_class is None:
+        # The same lookup the factory makes: the prefixed variable, then the
+        # bare one, then the in-memory default.
+        module = (
+            environment.get(InfrastructureFactory.PERSISTENCE_MODULE)
+            or "eventsourcing.popo"
+        )
+        try:
+            view_class = _VIEW_CLASSES[module]
+        except KeyError:
+            msg = (
+                f"{SliceName} has no view for persistence module {module!r}; set "
+                f"{environment.name.upper()}_PERSISTENCE_MODULE to one "
+                f"of {sorted(_VIEW_CLASSES)}."
+            )
+            raise InfrastructureFactoryError(msg) from None
     factory: InfrastructureFactory[{SliceName}View] = (
         InfrastructureFactory.construct(env=environment)
     )
@@ -399,28 +431,25 @@ first simply means the redelivery does no domain work at all.
 **Add `close()` to the abstract interface too, not just here.** The lifespan
 calls it without knowing which implementation it holds.
 
-To run against it, pass the class and a matching environment to `create_view()`.
-This `env` reaches **only the view's** factory — the runner no longer builds an
-application, so the write side is configured where `{ProjectName}App` is
-constructed in `main.py`:
+To deploy it, register it in `_VIEW_CLASSES` and select it in the app
+service's environment in `compose.yaml`. The lifespan keeps calling
+`create_view()` bare:
 
 ```python
-create_view(
-    view_class=Postgres{SliceName}View,
-    env={
-        # Read side — this view only, prefixed with the projection name.
-        "upper_snake_case({SliceName})_PERSISTENCE_MODULE": "eventsourcing.postgres",
-        # Connection settings for the view's own recorder.
-        "POSTGRES_DBNAME": "...",
-        "POSTGRES_HOST": "...",
-        "POSTGRES_USER": "...",
-        "POSTGRES_PASSWORD": "...",
-    },
-)
+_VIEW_CLASSES: dict[str, type[{SliceName}View]] = {
+    "eventsourcing.popo": POPO{SliceName}View,
+    "eventsourcing.postgres": Postgres{SliceName}View,
+}
 ```
 
-Read these from the process environment (`os.environ`) in the app's lifespan —
-never hard-code credentials in the module.
+```yaml
+      # compose.yaml, app service: this view only, prefixed with the projection name.
+      upper_snake_case({SliceName})_PERSISTENCE_MODULE: "eventsourcing.postgres"
+```
+
+The view reads its connection settings through the same prefix and falls back
+to the shared `POSTGRES_*` variables compose already sets. Never hard-code
+credentials in the module.
 
 **Move the write side with it.** A durable view over an in-memory event store is
 not a useful configuration: on restart the store is empty and the view is stale
@@ -446,10 +475,11 @@ wildcard, and persisting `tracking` on every branch. Slice-specific points:
 
 - **`Projection.name` is the snake_case slice name**, so it lines up with the
   route and module naming used everywhere else in this skill.
-- **`create_view()` defaults to the POPO view and `env=None`**, which needs
-  no configuration at all. Both parameters exist so a deployment can swap in
-  `Postgres{SliceName}View` from Step 7's lifespan without touching this
-  module; tests keep calling `create_view()` bare.
+- **`create_view()` with no arguments builds the POPO view** when nothing in
+  the environment says otherwise, which needs no configuration at all. A
+  deployment moves the view with `upper_snake_case({SliceName})_PERSISTENCE_MODULE`
+  without touching this module; tests keep calling `create_view()` bare, or pass
+  `view_class` to pin a backend.
 - **`create_runner()` takes the shared app and never constructs one.** That is
   the whole point: a privately-constructed application gets its own POPO store,
   so the view would never see the writes this slice exists to project.
@@ -1110,20 +1140,15 @@ generated, correct, and not a collision — do not try to suppress it.
 
 ### Choosing a durable backend
 
-**This lifespan is the one place the backend is chosen.** The bare
-`create_view()` above materializes into memory, which is the right default and
+**The lifespan never chooses the backend; the environment does, per view.** The
+bare `create_view()` above materializes into memory unless
+`upper_snake_case({SliceName})_PERSISTENCE_MODULE` (or the bare
+`PERSISTENCE_MODULE`) names another module, which is the right default and
 correct for a single-process deployment that can afford to rebuild on restart.
-For a durable view, pass the view class and its env:
-
-```python
-        snake_case({SliceName})_view = create_view(
-            view_class=Postgres{SliceName}View,
-            env={
-                "upper_snake_case({SliceName})_PERSISTENCE_MODULE": "eventsourcing.postgres",
-                # POSTGRES_DBNAME / HOST / USER / PASSWORD from os.environ
-            },
-        )
-```
+For a durable view, add `Postgres{SliceName}View` to `_VIEW_CLASSES` (Step 3)
+and set `upper_snake_case({SliceName})_PERSISTENCE_MODULE: "eventsourcing.postgres"`
+in the app service's environment in `compose.yaml`. The lifespan line stays as
+it is.
 
 **The write side moves separately now.** `create_view()`'s `env` scopes the view
 only; the event store's `PERSISTENCE_MODULE` is configured where
@@ -1161,11 +1186,11 @@ effects.
   `POPOTrackingRecorder` (in-memory) and `PostgresTrackingRecorder` (durable)
   are the two options for a DCB application. Declare an abstract
   `{SliceName}View` and let the projection, route, and tests depend only on
-  that, so swapping backends touches one line in the app lifespan.
+  that, so swapping backends touches one environment variable.
 - **`create_view()` resolves the recorder from the environment**, not from the
   import. `upper_snake_case({SliceName})_PERSISTENCE_MODULE` selects the factory
-  for *this view*; the `view_class` passed in must subclass the matching
-  concrete recorder or construction fails an assertion.
+  for *this view*, and `_VIEW_CLASSES` maps it to the matching implementation;
+  a module with none fails at startup with the variable to set.
 - **The runner subscribes to the shared application; it never builds one.**
   `ProjectionRunner` takes an application *class* and instantiates it, which
   would give the projection a private store the command routes cannot write
