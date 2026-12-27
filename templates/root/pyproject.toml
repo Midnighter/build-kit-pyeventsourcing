@@ -28,6 +28,8 @@ classifiers = [
 keywords = []
 dependencies = [
     "eventsourcing[pydantic,postgres,umadb] ==10.0.0a7",
+    # 0.4.5 imports names that 10.0.0a7 does not have, yet still allows it.
+    "eventsourcing-umadb ==0.4.4",
     "psycopg[binary] ~=3.3",
     "fastapi",
     "opentelemetry-api",
