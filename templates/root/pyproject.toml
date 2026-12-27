@@ -28,8 +28,10 @@ classifiers = [
 keywords = []
 dependencies = [
     "eventsourcing[pydantic,postgres,umadb] ==10.0.0a7",
-    # 0.4.5 imports names that 10.0.0a7 does not have, yet still allows it.
+    # 0.4.5 imports names that 10.0.0a7 does not have, yet still allows it, and
+    # 0.4.4 calls a read API that umadb 0.8 removed. compose runs a 0.7 server.
     "eventsourcing-umadb ==0.4.4",
+    "umadb ==0.7.7",
     "psycopg[binary] ~=3.3",
     "fastapi",
     "opentelemetry-api",
