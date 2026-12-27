@@ -497,6 +497,22 @@ Once the router is included the route exists on the real app, so **regenerate th
 
 ---
 
+## UI Contract
+
+**Only when handover is on** (the task's `Handover: on` line, else `"handover": true` in `.eventmodelers/config.json`; with it off, skip this section): once the command endpoint is built, invoke the `ui-contract` skill (write contract, `POST`): it publishes the contract
+as the `## UI Contract` section of the slice's feedback-lane markdown node, which the slice export then carries in `slice.json` `notes[]`. Do not restate the format here — the skill owns it.
+
+**Source for this stack:** the committed OpenAPI spec, read by `.build-kit/lib/ui_contract.py`. Regenerate the spec, then run the script with the route's `operation_id` and the slice definition you read in Step 1, quoted because the path may contain spaces:
+
+```sh
+hatch run docs:openapi
+hatch run docs:python -- .build-kit/lib/ui_contract.py snake_case({SliceName}) ".build-kit/.slices/<contextSlug>/<sliceFolder>/slice.json"
+```
+
+Publish the `yaml ui-contract` block it prints verbatim. A non-zero exit is an implementation bug: fix the model or the alias, never the contract.
+
+---
+
 ## Key patterns
 
 - **Decision state lives on `self`.** `__init__` sets defaults; `@event` handlers mutate them; `execute` reads them.
