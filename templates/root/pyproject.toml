@@ -207,21 +207,21 @@ description = """Run the unit tests."""
 dependency-groups = ["tests"]
 
 [tool.hatch.envs.unit-tests.scripts]
-run = "pytest {args:--cov=TODO --cov-report=term-missing} {root}/tests/unit"
+run = 'cd "{root}" && pytest -o testpaths=tests/unit {args:--cov=TODO --cov-report=term-missing}'
 
 [tool.hatch.envs.acceptance-tests]
 description = """Run the acceptance tests."""
 dependency-groups = ["tests"]
 
 [tool.hatch.envs.acceptance-tests.scripts]
-run = "pytest {args:--cov=TODO --cov-report=term-missing} {root}/tests/acceptance"
+run = 'cd "{root}" && pytest -o testpaths=tests/acceptance {args:--cov=TODO --cov-report=term-missing}'
 
 [tool.hatch.envs.integration-tests]
 description = """Run the integration tests."""
 dependency-groups = ["integration"]
 
 [tool.hatch.envs.integration-tests.scripts]
-run = "pytest {args:--cov=TODO --cov-report=term-missing} {root}/tests/integration"
+run = 'cd "{root}" && pytest -o testpaths=tests/integration {args:--cov=TODO --cov-report=term-missing}'
 
 [tool.hatch.envs.documentation-tests]
 description = """Run the documentation tests."""
@@ -229,4 +229,4 @@ dependency-groups = ["tests"]
 extra-dependencies = ["mktestdocs"]
 
 [tool.hatch.envs.documentation-tests.scripts]
-run = "pytest {args:--cov=TODO --cov-report=term-missing} {root}/tests/documentation"
+run = 'cd "{root}" && pytest -o testpaths=tests/documentation {args:--cov=TODO --cov-report=term-missing}'
