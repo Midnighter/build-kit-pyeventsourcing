@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Prepares an Amp orb: installs enola, puts pyeventsourcing and a fresh
-# Eventmodelers build-kit demo next to this repository, and indexes all three.
+# Prepares an Amp orb: installs enola and hatch, puts pyeventsourcing and two
+# fresh Eventmodelers demos (the CLI's blank build kit and this repository's kit)
+# next to this repository, and indexes all four.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 workspace="$(dirname "$repo_root")"
 pyeventsourcing="$workspace/pyeventsourcing"
 demo="$workspace/eventmodelers-demo"
+kit_demo="$workspace/pyeventsourcing-demo"
 
 step() { echo "==> $* ($(date +%T))"; }
 
@@ -19,6 +21,26 @@ exclude_enola() {
   grep -qx '.enola/' "$exclude" 2>/dev/null || echo '.enola/' >> "$exclude"
 }
 
+# Runs `eventmodelers init` with the remaining arguments in a new repository at
+# $1, unless a demo is already there.
+scaffold_demo() {
+  local dir="$1"
+  shift
+  if [ ! -f "$dir/.eventmodelers/config.json" ]; then
+    # Scaffold into a scratch directory and move it into place only when init
+    # succeeds, so a failed run never leaves a half-made demo that later runs skip.
+    rm -rf "$dir.tmp"
+    mkdir -p "$dir.tmp"
+    git -C "$dir.tmp" init --quiet
+    # Answers to init's prompts: 4 skips credentials (connect a board later),
+    # 2 turns off agent cost tracing, 1 keeps learnings on this machine.
+    (cd "$dir.tmp" && printf '4\n2\n1\n' | npx --yes @eventmodelers/cli@latest init "$@")
+    rm -rf "$dir"
+    mv "$dir.tmp" "$dir"
+  fi
+  exclude_enola "$dir"
+}
+
 step "Installing enola"
 export PATH="$HOME/.local/bin:$PATH"
 if ! command -v enola >/dev/null; then
@@ -29,6 +51,12 @@ fi
 enola --version
 exclude_enola "$repo_root"
 
+step "Installing hatch"
+if ! command -v hatch >/dev/null; then
+  uv tool install hatch
+fi
+hatch --version
+
 step "Cloning pyeventsourcing into $pyeventsourcing"
 if [ ! -d "$pyeventsourcing/.git" ]; then
   git clone --quiet --depth 1 https://github.com/pyeventsourcing/eventsourcing.git "$pyeventsourcing"
@@ -36,21 +64,14 @@ fi
 exclude_enola "$pyeventsourcing"
 
 step "Scaffolding the build-kit demo into $demo"
-if [ ! -f "$demo/.eventmodelers/config.json" ]; then
-  # Scaffold into a scratch directory and move it into place only when init
-  # succeeds, so a failed run never leaves a half-made demo that later runs skip.
-  rm -rf "$demo.tmp"
-  mkdir -p "$demo.tmp"
-  git -C "$demo.tmp" init --quiet
-  # Answers to init's prompts: 4 skips credentials (connect a board later),
-  # 2 turns off agent cost tracing, 1 keeps learnings on this machine.
-  (cd "$demo.tmp" && printf '4\n2\n1\n' | npx --yes @eventmodelers/cli@latest init --build-kit --demo)
-  rm -rf "$demo"
-  mv "$demo.tmp" "$demo"
-fi
-exclude_enola "$demo"
+scaffold_demo "$demo" --build-kit --demo
 
-for dir in "$repo_root" "$pyeventsourcing" "$demo"; do
+step "Scaffolding this repository's kit into $kit_demo"
+# `--git` clones this checkout's committed HEAD, so uncommitted changes to the
+# kit don't reach the demo. Delete the demo and rerun to pick up new commits.
+scaffold_demo "$kit_demo" --stack pyeventsourcing --git "file://$repo_root" --demo
+
+for dir in "$repo_root" "$pyeventsourcing" "$demo" "$kit_demo"; do
   step "Indexing $dir with enola"
   enola --generate "$dir"
 done
