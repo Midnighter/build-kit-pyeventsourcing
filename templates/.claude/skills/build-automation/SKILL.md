@@ -63,6 +63,7 @@ A slice is built *on* the shared runtime; it never carries a copy of it. Before 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
+| `api.py` | ditto — `command.py` imports its `ApiModel` |
 | `command.py` | ditto — the command this automation fires subclasses its `CommandSlice` |
 | `metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md`; this slice type imports its `CORRELATION_ID_KEY` and `CAUSATION_ID_KEY` |
 | `telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
@@ -896,7 +897,7 @@ The runner is started by the process-wide `ProjectionSupervisor` in
 
 The block below is the **body of the existing `lifespan`**, not a whole file — edit
 `main.py` in place. It already holds `create_app()` with `configure_telemetry()` and
-`instrument_app(app)` from *First-time project setup* (`.build-kit/CLAUDE.md` → step 6);
+`instrument_app(app)` from *First-time project setup* (`.build-kit/CLAUDE.md` → step 9);
 leave both alone. If this is the project's first projection, the lifespan is still the
 `with {ProjectName}App() as dcb_app:` form — upgrading it to an `AsyncExitStack` must carry
 `instrument_recorder(dcb_app)` across, or the event store silently stops being traced.
@@ -1372,5 +1373,5 @@ The command slice under
 - [ ] If the trigger event is recorded unconditionally, a test proves a duplicate trigger for completed work leaves the ledger empty, synchronised on a later event's position than the duplicate's own
 - [ ] No `routes.py` created (automations are not exposed via HTTP) — `health.py` is the one exception, and it is operational, not this slice's surface
 - [ ] `health.py` exists with `/livez` and `/readyz`, its router is `include_router`'d last in `create_app()`, and its 503 path has an integration test; added here if this slice registered the project's first supervisor, left untouched if an earlier one did
-- [ ] Step 0 ran: `command.py`, `metadata.py`, `telemetry.py`, `application.py`, `main.py`, `projection.py` and `tests/unit/test_projection.py` all exist, and anything created there was committed as a `chore:` before this slice
+- [ ] Step 0 ran: `api.py`, `command.py`, `metadata.py`, `telemetry.py`, `application.py`, `main.py`, `projection.py` and `tests/unit/test_projection.py` all exist, and anything created there was committed as a `chore:` before this slice
 - [ ] `process_event`'s `match` is wrapped in one `consumer_span(envelope, ...)` that re-raises, and `_fire`'s broad guard stays narrowly scoped to the command port — its already-applied branch logs at `info`, everything else still at `exception`
