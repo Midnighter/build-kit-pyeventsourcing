@@ -5,7 +5,7 @@ Backlog for the build kit itself. Not shipped into generated projects.
 ## Deferred: adopt `application/problem+json` for domain rejections
 
 From *Rethinking REST API Design* (Rico Fritzsche, 2026-07-09). The URL half of
-that article is adopted — see `templates/root/CLAUDE.md` → *API addressing*. The
+that article is adopted — see `templates/build-kit/CLAUDE.md` → *API addressing*. The
 error half is not, and this is what it would take.
 
 ### Where the kit is today
