@@ -192,6 +192,7 @@ from eventsourcing.domain import (
     get_metadata_from_context,
     put_metadata_in_context,
 )
+from eventsourcing.errors import InfrastructureFactoryError
 from eventsourcing.persistence import InfrastructureFactory, Tracking, TrackingRecorder
 from eventsourcing.popo import POPOTrackingRecorder
 from eventsourcing.projection import Projection
@@ -234,19 +235,27 @@ application:
 > `eventsourcing.dcb.postgres_tt`, so a `DcbApplication` cannot run on SQLite — and a
 > durable view paired with a non-durable event store buys nothing.
 
-You do not choose the backend by importing a different class at the call site. The view
-is built through `InfrastructureFactory.construct(...).tracking_recorder(view_class)`,
+**The backend is chosen per view, by environment.** No code changes to move a ledger:
+the view is built through `InfrastructureFactory.construct(...).tracking_recorder(view_class)`,
 and the factory is resolved from the **`PERSISTENCE_MODULE` environment variable**. So:
 
-- The `view_class` must subclass the concrete recorder matching the configured factory —
+- The view class must subclass the concrete recorder matching the configured factory —
   a `POPOFactory` asserts `issubclass(view_class, POPOTrackingRecorder)`,
-  `PostgresFactory` asserts `PostgresTrackingRecorder`. The wrong pair fails at startup.
+  `PostgresFactory` asserts `PostgresTrackingRecorder`. That is why `create_view()`
+  (Step 5) picks the class from `_VIEW_CLASSES` with the same lookup the factory makes,
+  and fails with a message naming the variable to set when the module has no
+  implementation, instead of tripping the factory's bare `assert`.
 - The environment is **name-scoped to `Projection.name`**. `Environment.get` tries
   `{NAME.upper()}_{KEY}` before the bare `{KEY}`, so
   `upper_snake_case({SliceName})_PERSISTENCE_MODULE` configures *this view* without
   touching the `DcbApplication`'s own persistence. The view and the event store can sit
   on different backends. This is why Step 5 constructs an `Environment` named after the
   projection.
+
+Unset, every ledger is in memory. To make this one durable, add
+`Postgres{SliceName}View` to `_VIEW_CLASSES` and set
+`upper_snake_case({SliceName})_PERSISTENCE_MODULE: "eventsourcing.postgres"` in the app
+service's environment in `compose.yaml`; other views stay where they are.
 
 Default to **POPO only** unless the slice definition asks for durability — an unused
 second implementation is dead code that still has to be maintained. The abstract
@@ -813,15 +822,42 @@ class {SliceName}Runner(SharedAppProjectionRunner):
         )
 
 
+# This view's implementations, by the persistence module that builds them.
+# Add an entry only together with the class it names.
+_VIEW_CLASSES: dict[str, type[{SliceName}View]] = {
+    "eventsourcing.popo": POPO{SliceName}View,
+}
+
+
 def create_view(
-    view_class: type[{SliceName}View] = POPO{SliceName}View,
+    view_class: type[{SliceName}View] | None = None,
     env: EnvType | None = None,
 ) -> {SliceName}View:
-    """Build the {SliceName} ledger view. Called ONCE per process."""
+    """Build the {SliceName} ledger view. Called ONCE per process.
+
+    With no `view_class`, the implementation follows this view's persistence
+    module (Step 3, *Choosing the view's backend*).
+    """
     environment = Environment(
         {SliceName}Projection.name,
         {**os.environ, **(env or {})},
     )
+    if view_class is None:
+        # The same lookup the factory makes: the prefixed variable, then the
+        # bare one, then the in-memory default.
+        module = (
+            environment.get(InfrastructureFactory.PERSISTENCE_MODULE)
+            or "eventsourcing.popo"
+        )
+        try:
+            view_class = _VIEW_CLASSES[module]
+        except KeyError:
+            msg = (
+                f"{SliceName} has no view for persistence module {module!r}; set "
+                f"{environment.name.upper()}_PERSISTENCE_MODULE to one "
+                f"of {sorted(_VIEW_CLASSES)}."
+            )
+            raise InfrastructureFactoryError(msg) from None
     factory: InfrastructureFactory[{SliceName}View] = (
         InfrastructureFactory.construct(env=environment)
     )
@@ -1361,7 +1397,7 @@ The command slice under
 - [ ] `get_entries()` takes no argument and returns copies, so callers cannot mutate view state
 - [ ] `add_entry` / `remove_entry` write the entry and its `Tracking` in one atomic step
 - [ ] `discard_entry` and `count_attempt` take **no** `Tracking`, and the two deleting methods share one private helper on the Postgres view
-- [ ] `view_class` subclasses the recorder matching the configured `PERSISTENCE_MODULE` (POPO unless durability was asked for)
+- [ ] `create_view()` picks the view class from `_VIEW_CLASSES` by the view's own persistence module, and `_VIEW_CLASSES` lists only implementations that exist (POPO unless durability was asked for)
 - [ ] If the model has a failure event: it is in `topics`, injected as a separate optional port, its recording is itself guarded, and its slice's boundary can never match
 - [ ] If the model has **no** failure event: no failure port, no third topic, no `_retry` branch — `drain()` alone is the recovery path
 - [ ] `correlation_id` carried forward (omitted if absent); `causation_id` set to `str(envelope.uuid)` — never taken from a client
