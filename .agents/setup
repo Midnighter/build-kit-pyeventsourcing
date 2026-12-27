@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepares an Amp orb: installs enola, hatch, and Claude Code, puts
+# Prepares an Amp orb: installs enola, hatch, Claude Code, and Docker, puts
 # pyeventsourcing and two fresh Eventmodelers demos (the CLI's blank build kit
 # and this repository's kit) next to this repository, and indexes all four.
 set -euo pipefail
@@ -64,6 +64,46 @@ if ! command -v claude >/dev/null; then
   curl -fsSL https://claude.ai/install.sh | bash
 fi
 claude --version
+
+step "Installing Docker with Compose"
+# Docker Engine with the Compose and Buildx plugins from Docker's Debian repo,
+# so a demo's compose.yaml and Dockerfiles can run here. The orb image may
+# already ship the engine without the plugins.
+docker_packages=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
+install_docker() {
+  if ! grep -rqs download.docker.com /etc/apt/sources.list.d/; then
+    sudo install -m 0755 -d /etc/apt/keyrings
+    sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+    sudo chmod a+r /etc/apt/keyrings/docker.asc
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+      | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+  fi
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${docker_packages[@]}"
+}
+for pkg in "${docker_packages[@]}"; do
+  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+    install_docker
+    break
+  fi
+done
+# Agent processes do not carry the docker group, so open the socket to all
+# local users. Orbs are single-user sandboxes.
+socket_conf=/etc/systemd/system/docker.socket.d/amp-orb.conf
+socket_mode="$(printf '[Socket]\nSocketMode=0666')"
+socket_changed=false
+if [ "$(cat "$socket_conf" 2>/dev/null)" != "$socket_mode" ]; then
+  sudo install -d "$(dirname "$socket_conf")"
+  printf '%s\n' "$socket_mode" | sudo tee "$socket_conf" >/dev/null
+  socket_changed=true
+fi
+sudo systemctl daemon-reload
+sudo systemctl enable --now docker.socket docker.service
+if [ "$socket_changed" = true ]; then
+  sudo systemctl restart docker.socket docker.service
+fi
+docker --version
+docker compose version
 
 step "Cloning pyeventsourcing into $pyeventsourcing"
 if [ ! -d "$pyeventsourcing/.git" ]; then
