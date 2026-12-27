@@ -5,7 +5,10 @@ services:
       dockerfile: Dockerfile.development
     container_name: TODO
     environment:
-      SUBSCRIPTIONS_PERSISTENCE_MODULE: "eventsourcing_umadb"
+      # The DCB application reads its settings with its context name as a prefix,
+      # which puts its events in UmaDB, while the unprefixed PERSISTENCE_MODULE
+      # below keeps the projections in Postgres.
+      TODO_PERSISTENCE_MODULE: "eventsourcing_umadb"
       UMADB_URI: "http://eventstore:50051"
       OTEL_SERVICE_NAME: TODO
       OTEL_EXPORTER_OTLP_ENDPOINT: http://observability:4317
