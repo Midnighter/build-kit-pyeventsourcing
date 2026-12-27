@@ -6,9 +6,11 @@ Placeholders below follow the build skills: `{ProjectName}` is `[project] name` 
 
 ## Tooling
 
-- **hatch** manages every Python environment. Never call `python`/`pip`/`pytest` directly — use `hatch -e dev run <cmd>` or `hatch -e dev shell`. Each test suite has its own env: `unit-tests`, `acceptance-tests`, `integration-tests`, `documentation-tests`.
-- **Run a suite as `hatch -e <env> run run`.** Each of those four envs defines its own `run` script that already carries the coverage flags *and the path to that suite's directory*. Running the whole set is four invocations, one per env; there is no single command that runs everything.
-- **Never `hatch -e <env> run pytest` with no path.** `[tool.pytest.ini_options] testpaths = ["tests"]` is global, so a bare `pytest` collects **every** suite from inside a single suite's env — where the other suites' dependencies are absent, and where the duplicate basenames below collide. Naming a path explicitly (`hatch -e unit-tests run pytest tests/unit/test_projection.py -q --no-cov`) is fine and is the right way to iterate on one file.
+- **hatch** manages every Python environment. Never call `python`/`pip`/`pytest` directly — use `hatch run dev:<command>` or `hatch shell dev`. Each test suite has its own env: `unit-tests`, `acceptance-tests`, `integration-tests`, `documentation-tests`.
+- **Run a suite as `hatch run <env>:run`.** Each of those four envs defines its own `run` script that runs that suite's directory with coverage. Running the whole set is four invocations, one per env; there is no single command that runs everything.
+- **Narrow a run as `hatch run <env>:run -- <path>`**, for example `hatch run unit-tests:run -- tests/unit/test_projection.py -q`. The path is relative to the project root. Any argument replaces the coverage flags; flags alone (`-- -x`) still run only that suite.
+- **Arguments always follow `--`**, so hatch cannot mistake one for its own option.
+- **Always go through `<env>:run`, never call `pytest` in a suite's env yourself.** `[tool.pytest.ini_options] testpaths = ["tests"]` is global, so a bare `pytest` collects **every** suite from inside a single suite's env — where the other suites' dependencies are absent, and where the duplicate basenames below collide. The `run` scripts narrow `testpaths` to their own suite.
 - **pre-commit** runs on every commit. All hooks must pass; the list is authoritative in `.pre-commit-config.yaml`.
 - **Commit each unit of work.** When a coherent chunk is done (a slice, a bug fix, a refactor), commit it. `git commit` triggers the pre-commit hooks, which is the intended way to catch header/docstring/style violations — don't rely on eyeballing the compliance rules below. If a hook rewrites files, stage the result and re-run until the commit succeeds.
 
@@ -174,7 +176,7 @@ Each is written **once** per project and is never a per-slice artefact. The last
 
 The order below matters: `telemetry.py` imports `CommandSlice` from `command.py` and `CORRELATION_ID_KEY` from `metadata.py`, `application.py` imports `command_metadata` from `metadata.py` and `command_span` from `telemetry.py`, `main.py` imports `MetadataMiddleware` from `metadata.py`, and `view.py` imports `{ProjectName}App` from `application.py`. `metadata.py` imports nothing of the project's own, which is why it can come this early. When `auth.py` arrives later it imports its two key constants from `metadata.py` too, and the slices' `routes.py` modules import their `require_*` dependency from it.
 
-1. **Resolve every `TODO` placeholder in `pyproject.toml`.** `grep -n TODO pyproject.toml` to find them all: `[project] name`, `description`, `authors`; `packages = ["src/TODO"]` and `version-file = "src/TODO/_version.py"`; `[tool.coverage.paths] source`/`omit`; `[tool.ruff] exclude`; `[tool.ruff.lint.isort] known-first-party`; `pyrefly check src/TODO`; and the three `--cov=TODO` occurrences in the `unit-tests`/`acceptance-tests`/`integration-tests` scripts. Never create `src/snake_case({ProjectName})/_version.py` by hand — `hatch-vcs` generates it at build time and it's gitignored.
+1. **Resolve every `TODO` placeholder in `pyproject.toml`.** `grep -n TODO pyproject.toml` to find them all: `[project] name`, `description`, `authors`; `packages = ["src/TODO"]` and `version-file = "src/TODO/_version.py"`; `[tool.coverage.paths] source`/`omit`; `[tool.ruff] exclude`; `[tool.ruff.lint.isort] known-first-party`; `pyrefly check src/TODO`; and the four `--cov=TODO` occurrences in the `unit-tests`/`acceptance-tests`/`integration-tests`/`documentation-tests` scripts. Never create `src/snake_case({ProjectName})/_version.py` by hand — `hatch-vcs` generates it at build time and it's gitignored.
 2. **Create `src/snake_case({ProjectName})/__init__.py`** — copyright header plus a one-line module docstring naming the package.
 3. **Create `src/snake_case({ProjectName})/command.py`** — the base class every state-change slice inherits and the outcome it carries. See *Command outcomes* below for why each field exists.
    ```python
@@ -375,14 +377,44 @@ Do not create placeholder tests as part of this setup — see *Test layout* belo
 
 ## Building a Slice
 
-Every slice is built by a skill, never by hand. Read `sliceType` from
-`.build-kit/.slices/<contextName>/<folder>/slice.json` and invoke the matching skill:
+Every slice is built by a skill, never by hand; *Event-only slices* below are the one
+exception. Fields, event names, command names and business rules come from `slice.json`.
+
+At the start of every session, read `.build-kit/AGENTS.md` if it exists: it holds the
+project's accumulated learnings. Record a new one with
+`npx @eventmodelers/cli learn "<line>" --topic <topic>`, never by editing the file.
+
+### Status
+
+Who sets a slice's status depends on how the build started:
+
+- **Queued task:** before anything else, claim the slice as the `update-slice-status` skill
+  describes (`claim_slice`, not a plain status write), which sets it to `InProgress`. Set the
+  final status with the same skill.
+- **Run-loop build** (the task request names the slice to build): the loop has already set
+  `InProgress`. Never call `update-slice-status`; record the outcome with
+  `npx @eventmodelers/cli slice-status <status>`.
+
+Finish with `Done`, or with `Waiting` for a state-change or state-view slice when handover is
+on (see the `ui-contract` skill). A `Target status:` line in the task overrides both: use
+exactly what it says.
+
+### Which skill
+
+Read the slice definition from `.build-kit/.slices/<contextName>/<folder>/slice.json`.
+**A file holding only `id`, `title`, `status` and `sliceType` is a summary stub, not an
+empty slice.** Run `/load-slice` with the slice's `sliceId` and read the file again before
+concluding that a slice is empty.
+
+Then route on `sliceType`:
 
 | `sliceType` | Skill | Builds |
 |---|---|---|
 | `STATE_CHANGE` | `build-state-change` | A `CommandSlice` plus its `POST` route |
 | `STATE_VIEW` | `build-state-view` | A read model plus its `GET` route |
 | `AUTOMATION` | `build-automation` | A `Projection` that reacts to events by issuing a command |
+| `TRANSLATION` | `build-automation` | Read `description` and `notes` first; build what they ask for, an automation if they don't say |
+| `UNDEFINED` or missing | by content, first match | `processors` → `build-automation`; `readmodels` → `build-state-view`; `commands` → `build-state-change`; events only → *Event-only slices* |
 
 `build-state-view` then splits again, inside the skill: on-demand (the default — replay a
 `Slice` per request, no background thread) or materialized (a `Projection` kept up to date
@@ -393,6 +425,72 @@ Each skill begins with **Step 0 — Verify the shared runtime**, which re-checks
 list in *First-time project setup* above. Do not skip it, even on a project that has
 already shipped slices: the shared runtime is what a slice is built *on*, and a project
 missing a piece of it will otherwise keep producing slices that quietly lack it.
+
+### Event-only slices
+
+A slice with `events` but no `commands`, `readmodels` or `processors` has no skill. Build it
+like this:
+
+1. Check the shared runtime as a skill's Step 0 would, and create what is missing.
+2. Add each event's `Decision` class to
+   `src/snake_case({ProjectName})/snake_case({Context})/events.py`, following the *Event
+   pattern* in Step 2 of `build-state-change`. Add no slice folder and no route.
+3. Run the `style` and `types` slice checks (there are no slice tests), commit, and finish as
+   `Done`, or with the task's `Target status:`. Do not use `/request-feedback`: it would mark
+   the slice `Blocked`.
+
+### Ambiguity
+
+**Default: make a reasonable assumption and build the slice.** If a detail is unclear or
+missing (an example value, a field type, a status mapping, a referenced event that isn't
+modeled yet), pick the most sensible reading of `slice.json`, its specifications and the
+surrounding model, write the assumption as a one-line code comment, and build. Use
+`/request-feedback` only when nothing runnable can be produced: it marks the slice
+`Blocked`, which must mean "impossible without a human".
+
+### Baseline gate
+
+Before touching code, run `npx @eventmodelers/cli build-baseline check --scope backend` and
+act on its verdict:
+
+- `UNCHANGED`: nothing on the board changed since the last recorded build. Do not rebuild;
+  run the slice checks and finish.
+- `CHANGED`: it lists the elements that changed, were added or were removed. Diff
+  `slice.json` against the code for exactly those and fix every difference.
+- `NO_BASELINE` or `UNKNOWN`: do one full field-by-field diff of `slice.json` against the
+  code. Never treat `UNKNOWN` as `UNCHANGED`.
+
+After the slice checks pass and before committing, run
+`npx @eventmodelers/cli build-baseline record --scope backend` and commit the
+`ui-baseline.json` it writes into the slice's `.build-kit/.slices/<contextName>/<folder>/`
+folder. If it cannot read the board, it prints `UNKNOWN` and writes nothing. Outside a
+run-loop build, add `--slice <sliceId>` to both commands.
+
+### Verify against slice.json
+
+Every command field, event field and specification in `slice.json` must appear in the code,
+and the code must have no field that `slice.json` lacks. Field names must match
+`slice.json`, written in snake_case in Python (`itemId` → `item_id`). This also applies when
+a `Done` slice comes back as `Planned`: diff it field by field instead of assuming it is
+already implemented.
+
+### Slice checks
+
+Run these for the slice you built:
+
+```sh
+hatch run style:check
+hatch run types:check
+hatch run acceptance-tests:run -- tests/acceptance/<context>/<slice> -q
+hatch run integration-tests:run -- tests/integration/<context>/test_<slice>.py -q
+```
+
+Here `<context>` and `<slice>` are `snake_case({Context})` and `snake_case({SliceName})`, as
+in the test paths the skills create, not the folder names under `.build-kit/.slices/`.
+
+When they pass, commit with `feat: [Slice Name]`. `git commit` then runs every hook in
+`.pre-commit-config.yaml`, including the full suites and the `docs/openapi.json`
+regeneration. If a hook rewrites files, stage them and commit again.
 
 ## pyeventsourcing DCB API quick reference
 
