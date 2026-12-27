@@ -31,6 +31,7 @@ dependencies = [
     "psycopg[binary] ~=3.3",
     "fastapi",
     "opentelemetry-api",
+    "uvicorn[standard]",
 ]
 
 [project.optional-dependencies]
@@ -67,6 +68,9 @@ version-file = "src/TODO/_version.py"
 
 [tool.hatch.version]
 source = "vcs"
+
+[tool.fastapi]
+entrypoint = "TODO.main:create_app"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -154,7 +158,7 @@ features = []
 [tool.hatch.envs.dev]
 description = """Development environment."""
 dependency-groups = ["style", "types", "docs", "tests", "integration"]
-extra-dependencies = ["pre-commit"]
+extra-dependencies = ["pre-commit", "fastapi-cli[standard]"]
 features = ["telemetry"]
 
 [tool.hatch.envs.dev.env-vars]
