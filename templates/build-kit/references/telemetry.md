@@ -21,17 +21,22 @@ from them at code-generation time, never carried separately.
 
 | Placeholder | Derived from | Example |
 |---|---|---|
-| `{ProjectName}` | `[project] name` in `pyproject.toml`, PascalCase | `CourseSubscriptions` |
-| `snake_case({ProjectName})` | the single top-level package under `src/` — **confirm it on disk** rather than deriving a name that is not there | `course_subscriptions` |
-| `{ProjectAuthor}` | `name` from `[project] authors` — copy the exact spelling already used by existing modules | `Moritz E. Beber` |
+| `{ProjectName}` | `[project] name` in `pyproject.toml`, PascalCase | `MyProject` |
+| `snake_case({ProjectName})` | the single top-level package under `src/` — **confirm it on disk** rather than deriving a name that is not there | `my_project` |
+| `{ProjectAuthor}` | `name` from `[project] authors` — copy the exact spelling already used by existing modules | `A. N. Author` |
 | `{YYYY}` | the current year, matching the headers on existing modules | `2026` |
-| `{Context}` | the bounded context in PascalCase, from the slice definition's `context` field. `snake_case({Context})` is the sub-package under the project package | `CourseSubscriptions` → `src/course_subscriptions/course_subscriptions/` |
-| `{SliceName}` | the slice title in PascalCase | `RegisterStudent` |
-| `{EventName}` | any event `Decision` in `snake_case({Context})/events.py` — the tests only need one that exists | `CourseRegistered` |
+| `{Context}` | the bounded context in PascalCase, from the slice definition's `context` field. `snake_case({Context})` is the sub-package under the project package | `Kennel` → `src/my_project/kennel/` |
+| `{SliceName}` | the slice title in PascalCase | `RegisterDog` |
+| `{EventName}` | any event `Decision` in `snake_case({Context})/events.py` — the tests only need one that exists | `DogRegistered` |
 
-A project's context often shares its name with the project, which is why the package path
-doubles up (`src/course_subscriptions/course_subscriptions/`). That is expected, not a
-mistake to correct.
+The Example column is a worked illustration only — every value comes from the project you
+are in, never from this table.
+
+**When a context shares the project's name, the package path doubles up** —
+`src/my_project/my_project/` for a `MyProject` context inside `MyProject`. That is
+expected, not a mistake to correct: `{Context}` is resolved from the slice definition, and
+the two segments mean different things even when they spell the same. Do not collapse them
+to one.
 
 Every file below still needs the copyright header and docstrings the pre-commit hooks
 enforce — they are present in these templates, unlike the abbreviated ones in the build
@@ -51,13 +56,14 @@ import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from eventsourcing.domain import put_metadata_in_context
+from eventsourcing.domain import get_metadata_from_context, put_metadata_in_context
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.propagate import extract, inject
-from opentelemetry.trace import Link, SpanKind
+from opentelemetry.trace import Link, Span, SpanKind
 
 from snake_case({ProjectName}).command import CommandSlice
+from snake_case({ProjectName}).metadata import CORRELATION_ID_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -137,6 +143,20 @@ def instrument_app(app: FastAPI) -> None:
     FastAPIInstrumentor.instrument_app(app)
 
 
+def _set_correlation_id(span: Span, metadata: dict[str, str]) -> None:
+    """
+    Copy the correlation id, if there is one, from metadata onto a span.
+
+    Args:
+        span: The span to annotate.
+        metadata: The event metadata to read the correlation id from.
+
+    """
+    correlation_id = metadata.get(CORRELATION_ID_KEY)
+    if correlation_id is not None:
+        span.set_attribute(CORRELATION_ID_KEY, correlation_id)
+
+
 @contextmanager
 def command_span(slice_: TSlice) -> Iterator[None]:
     """
@@ -153,6 +173,12 @@ def command_span(slice_: TSlice) -> Iterator[None]:
     span context is invalid and `inject` writes nothing, so the carrier is
     checked before it is put into context rather than recording an empty entry.
 
+    The `correlation_id` already in context is copied onto the span as an
+    attribute. Traces and the event log are then joinable in both directions
+    without either becoming the other's source of truth — which matters,
+    because a trace expires with the collector's retention window while the
+    event log does not.
+
     Args:
         slice_: The slice being advanced, executed, and saved.
 
@@ -162,7 +188,8 @@ def command_span(slice_: TSlice) -> Iterator[None]:
     """
     kind = "command" if isinstance(slice_, CommandSlice) else "replay"
     tracer = trace.get_tracer(TRACER_NAME)
-    with tracer.start_as_current_span(f"{kind} {type(slice_).__name__}"):
+    with tracer.start_as_current_span(f"{kind} {type(slice_).__name__}") as span:
+        _set_correlation_id(span, get_metadata_from_context())
         carrier: dict[str, str] = {}
         inject(carrier)
         if not carrier:
@@ -212,7 +239,10 @@ def consumer_span(envelope: TaggedEvent[Decision], name: str) -> Iterator[None]:
         context=Context(),
         kind=SpanKind.CONSUMER,
         links=links,
-    ):
+    ) as span:
+        # Read off the envelope, not the context: this thread inherits no
+        # contextvars, so the event itself is the only source here.
+        _set_correlation_id(span, envelope.metadata)
         yield
 
 
@@ -269,12 +299,13 @@ ever edited again for telemetry, and neither is a per-slice edit.
 ### `src/snake_case({ProjectName})/application.py`
 
 ```python
+from snake_case({ProjectName}).metadata import command_metadata
 from snake_case({ProjectName}).telemetry import command_span
 
 
 class {ProjectName}App(DcbApplication):
     def do(self, s: TSlice) -> TSlice:
-        with command_span(s):
+        with command_metadata(), command_span(s):
             ...            # the existing body, unchanged
             return s
 ```
@@ -282,6 +313,10 @@ class {ProjectName}App(DcbApplication):
 The span wraps the **whole** body, `save()` included, because `trigger_event` fires inside
 `execute()` and the trace context has to still be in scope when the events are constructed
 *and* when they are appended.
+
+`command_metadata()` sits **outside** `command_span(s)`, so `_set_correlation_id` finds a
+`correlation_id` in context to annotate the span with. See
+`.build-kit/references/metadata.md` for that module.
 
 ### `src/snake_case({ProjectName})/main.py`
 
@@ -515,8 +550,8 @@ the no-op path, so they need no SDK:
   `TaggedEvent` with `metadata={}` and assert the block runs.
 - **`consumer_span` re-raises** — same shape as
   `test_command_span_does_not_swallow_exceptions`. This is the one that matters: a span
-  that suppressed would let the projection advance past a poison event while `/healthz`
-  still reported 200.
+  that suppressed would let the projection advance past a poison event while `/livez`
+  and `/readyz` both still reported 200.
 
 ---
 
