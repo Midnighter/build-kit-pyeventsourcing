@@ -2,6 +2,9 @@
 # Prepares an Amp orb: installs enola, hatch, Claude Code, and Docker, puts
 # pyeventsourcing and two fresh Eventmodelers demos (the CLI's blank build kit
 # and this repository's kit) next to this repository, and indexes all four.
+# Each step runs on its own, so a failed step doesn't stop the ones after it.
+# The script still exits non-zero if any step failed, so Amp publishes no
+# snapshot and the next orb retries.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,7 +13,26 @@ pyeventsourcing="$workspace/pyeventsourcing"
 demo="$workspace/eventmodelers-demo"
 kit_demo="$workspace/pyeventsourcing-demo"
 
-step() { echo "==> $* ($(date +%T))"; }
+export PATH="$HOME/.local/bin:$PATH"
+
+failed=()
+
+# Runs the remaining arguments as step $1 in a subshell with errexit, records a
+# failure, and carries on. The subshell must not sit inside an `if` or `||`,
+# because bash turns errexit off there.
+step() {
+  local name="$1" status
+  shift
+  echo "==> $name ($(date +%T))"
+  set +e
+  (set -e; "$@")
+  status=$?
+  set -e
+  if [ "$status" -ne 0 ]; then
+    echo "==> FAILED: $name (exit $status)" >&2
+    failed+=("$name")
+  fi
+}
 
 # Keeps enola's output directory out of a repository's git status without
 # changing its tracked files.
@@ -19,6 +41,80 @@ exclude_enola() {
   exclude="$(git -C "$1" rev-parse --path-format=absolute --git-path info/exclude)"
   mkdir -p "$(dirname "$exclude")"
   grep -qx '.enola/' "$exclude" 2>/dev/null || echo '.enola/' >> "$exclude"
+}
+
+install_enola() {
+  if ! command -v enola >/dev/null; then
+    # No Ruby in these repositories, so skip the Rubydex download.
+    curl -fsSL --compressed https://raw.githubusercontent.com/enola-labs/enola/main/install.sh \
+      | ENOLA_NO_RUBYDEX_FETCH=1 sh
+  fi
+  enola --version
+  exclude_enola "$repo_root"
+}
+
+install_hatch() {
+  if ! command -v hatch >/dev/null; then
+    uv tool install hatch
+  fi
+  hatch --version
+}
+
+# The build loop runs `claude`; it authenticates with CLAUDE_CODE_OAUTH_TOKEN or
+# ANTHROPIC_API_KEY from the orb's environment.
+install_claude() {
+  if ! command -v claude >/dev/null; then
+    curl -fsSL https://claude.ai/install.sh | bash
+  fi
+  claude --version
+}
+
+# Docker Engine with the Compose and Buildx plugins from Docker's Debian repo,
+# so a demo's compose.yaml and Dockerfiles can run here. The orb image may
+# already ship the engine without the plugins.
+install_docker() {
+  local docker_packages=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
+  local pkg missing=false
+  for pkg in "${docker_packages[@]}"; do
+    if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+      missing=true
+    fi
+  done
+  if [ "$missing" = true ]; then
+    if ! grep -rqs download.docker.com /etc/apt/sources.list.d/; then
+      sudo install -m 0755 -d /etc/apt/keyrings
+      sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+      sudo chmod a+r /etc/apt/keyrings/docker.asc
+      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+        | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+    fi
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${docker_packages[@]}"
+  fi
+  # Agent processes do not carry the docker group, so open the socket to all
+  # local users. Orbs are single-user sandboxes.
+  local socket_conf=/etc/systemd/system/docker.socket.d/amp-orb.conf
+  local socket_mode socket_changed=false
+  socket_mode="$(printf '[Socket]\nSocketMode=0666')"
+  if [ "$(cat "$socket_conf" 2>/dev/null)" != "$socket_mode" ]; then
+    sudo install -d "$(dirname "$socket_conf")"
+    printf '%s\n' "$socket_mode" | sudo tee "$socket_conf" >/dev/null
+    socket_changed=true
+  fi
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now docker.socket docker.service
+  if [ "$socket_changed" = true ]; then
+    sudo systemctl restart docker.socket docker.service
+  fi
+  docker --version
+  docker compose version
+}
+
+clone_pyeventsourcing() {
+  if [ ! -d "$pyeventsourcing/.git" ]; then
+    git clone --quiet --depth 1 https://github.com/pyeventsourcing/eventsourcing.git "$pyeventsourcing"
+  fi
+  exclude_enola "$pyeventsourcing"
 }
 
 # Runs `eventmodelers init` with the remaining arguments in a new repository at
@@ -41,87 +137,25 @@ scaffold_demo() {
   exclude_enola "$dir"
 }
 
-step "Installing enola"
-export PATH="$HOME/.local/bin:$PATH"
-if ! command -v enola >/dev/null; then
-  # No Ruby in these repositories, so skip the Rubydex download.
-  curl -fsSL --compressed https://raw.githubusercontent.com/enola-labs/enola/main/install.sh \
-    | ENOLA_NO_RUBYDEX_FETCH=1 sh
-fi
-enola --version
-exclude_enola "$repo_root"
-
-step "Installing hatch"
-if ! command -v hatch >/dev/null; then
-  uv tool install hatch
-fi
-hatch --version
-
-step "Installing Claude Code"
-# The build loop runs `claude`; it authenticates with CLAUDE_CODE_OAUTH_TOKEN or
-# ANTHROPIC_API_KEY from the orb's environment.
-if ! command -v claude >/dev/null; then
-  curl -fsSL https://claude.ai/install.sh | bash
-fi
-claude --version
-
-step "Installing Docker with Compose"
-# Docker Engine with the Compose and Buildx plugins from Docker's Debian repo,
-# so a demo's compose.yaml and Dockerfiles can run here. The orb image may
-# already ship the engine without the plugins.
-docker_packages=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
-install_docker() {
-  if ! grep -rqs download.docker.com /etc/apt/sources.list.d/; then
-    sudo install -m 0755 -d /etc/apt/keyrings
-    sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-    sudo chmod a+r /etc/apt/keyrings/docker.asc
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
-      | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-  fi
-  sudo apt-get update -qq
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${docker_packages[@]}"
-}
-for pkg in "${docker_packages[@]}"; do
-  if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
-    install_docker
-    break
-  fi
-done
-# Agent processes do not carry the docker group, so open the socket to all
-# local users. Orbs are single-user sandboxes.
-socket_conf=/etc/systemd/system/docker.socket.d/amp-orb.conf
-socket_mode="$(printf '[Socket]\nSocketMode=0666')"
-socket_changed=false
-if [ "$(cat "$socket_conf" 2>/dev/null)" != "$socket_mode" ]; then
-  sudo install -d "$(dirname "$socket_conf")"
-  printf '%s\n' "$socket_mode" | sudo tee "$socket_conf" >/dev/null
-  socket_changed=true
-fi
-sudo systemctl daemon-reload
-sudo systemctl enable --now docker.socket docker.service
-if [ "$socket_changed" = true ]; then
-  sudo systemctl restart docker.socket docker.service
-fi
-docker --version
-docker compose version
-
-step "Cloning pyeventsourcing into $pyeventsourcing"
-if [ ! -d "$pyeventsourcing/.git" ]; then
-  git clone --quiet --depth 1 https://github.com/pyeventsourcing/eventsourcing.git "$pyeventsourcing"
-fi
-exclude_enola "$pyeventsourcing"
-
-step "Scaffolding the build-kit demo into $demo"
-scaffold_demo "$demo" --build-kit --demo
-
-step "Scaffolding this repository's kit into $kit_demo"
+step "Installing enola" install_enola
+step "Installing hatch" install_hatch
+step "Installing Claude Code" install_claude
+step "Installing Docker with Compose" install_docker
+step "Cloning pyeventsourcing into $pyeventsourcing" clone_pyeventsourcing
+step "Scaffolding the build-kit demo into $demo" \
+  scaffold_demo "$demo" --build-kit --demo
 # `--git` clones this checkout's committed HEAD, so uncommitted changes to the
 # kit don't reach the demo. Delete the demo and rerun to pick up new commits.
-scaffold_demo "$kit_demo" --stack pyeventsourcing --git "file://$repo_root" --demo
+step "Scaffolding this repository's kit into $kit_demo" \
+  scaffold_demo "$kit_demo" --stack pyeventsourcing --git "file://$repo_root" --demo
 
 for dir in "$repo_root" "$pyeventsourcing" "$demo" "$kit_demo"; do
-  step "Indexing $dir with enola"
-  enola --generate "$dir"
+  step "Indexing $dir with enola" enola --generate "$dir"
 done
 
-step "Setup complete"
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "==> Setup finished with ${#failed[@]} failed step(s) ($(date +%T)):" >&2
+  printf '  - %s\n' "${failed[@]}" >&2
+  exit 1
+fi
+echo "==> Setup complete ($(date +%T))"
