@@ -43,11 +43,29 @@ exclude_enola() {
   grep -qx '.enola/' "$exclude" 2>/dev/null || echo '.enola/' >> "$exclude"
 }
 
+# Does what enola's install.sh does, minus its Rubydex download (no Ruby in
+# these repositories). install.sh asks GitHub's API for the latest version,
+# which allows 60 unauthenticated requests per hour per IP, and orbs share IPs,
+# so it often gets a 403. The releases/latest page redirects to the latest tag
+# without that limit.
 install_enola() {
   if ! command -v enola >/dev/null; then
-    # No Ruby in these repositories, so skip the Rubydex download.
-    curl -fsSL --compressed https://raw.githubusercontent.com/enola-labs/enola/main/install.sh \
-      | ENOLA_NO_RUBYDEX_FETCH=1 sh
+    local arch version base tmp
+    case "$(uname -m)" in
+      x86_64) arch=amd64 ;;
+      aarch64 | arm64) arch=arm64 ;;
+      *) echo "No enola build for $(uname -m)" >&2; return 1 ;;
+    esac
+    version="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/enola-labs/enola/releases/latest)"
+    version="${version##*/tag/}"
+    base="enola-${version#v}-linux-$arch"
+    tmp="$(mktemp -d)"
+    curl -fsSL --output-dir "$tmp" \
+      -O "https://github.com/enola-labs/enola/releases/download/$version/$base.tar.gz" \
+      -O "https://github.com/enola-labs/enola/releases/download/$version/$base.sha256"
+    (cd "$tmp" && sha256sum -c "$base.sha256" && tar xzf "$base.tar.gz")
+    install -D -m 755 "$tmp/$base" "$HOME/.local/bin/enola"
+    rm -rf "$tmp"
   fi
   enola --version
   exclude_enola "$repo_root"
