@@ -3,6 +3,7 @@
 - Date: 2026-08-14
 - Status: ACCEPTED
 - Author: Moritz E. Beber
+- Amended 2026-12-31 by ADR023: each view is in-memory by default, but can pick its backend through persistence settings.
 
 ## Decision
 
