@@ -2,8 +2,8 @@
 
 - Date: 2026-08-14
 - Status: ACCEPTED
+- Amended by [ADR023 - Choose each materialized view's backend by its persistence settings](adr023-choose-each-materialized-views-backend-by-its-persistence-settings.md), 2026-12-27: Each view is in memory by default and picks its backend through its own persistence settings.
 - Author: Moritz E. Beber
-- Amended 2026-12-31 by ADR023: each view is in-memory by default, but can pick its backend through persistence settings.
 
 ## Decision
 

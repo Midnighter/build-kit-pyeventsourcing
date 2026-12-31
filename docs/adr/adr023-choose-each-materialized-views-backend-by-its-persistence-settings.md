@@ -2,6 +2,7 @@
 
 - Date: 2026-12-27
 - Status: ACCEPTED
+- Amends [ADR017 - Store materialized views in Postgres](adr017-store-materialized-views-in-postgres.md)
 - Author: Moritz E. Beber
 
 ## Decision
