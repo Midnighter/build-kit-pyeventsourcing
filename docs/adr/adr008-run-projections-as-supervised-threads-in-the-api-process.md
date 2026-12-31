@@ -1,7 +1,8 @@
 # ADR008 - Run projections as supervised threads in the API process
 
 - Date: 2026-08-11
-- Status: ACCEPTED
+- Status: SUPERSEDED
+- Superseded by [ADR028 - Place each event processor where its state lives](adr028-place-each-event-processor-where-its-state-lives.md), 2026-12-28: Runs in-memory processors in the API and durable processors always in a worker, each over its own application.
 - Author: Moritz E. Beber
 
 ## Decision

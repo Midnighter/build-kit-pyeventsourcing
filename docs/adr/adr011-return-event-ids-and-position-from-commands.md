@@ -1,7 +1,8 @@
 # ADR011 - Return event ids and position from commands
 
 - Date: 2026-08-11
-- Status: ACCEPTED
+- Status: SUPERSEDED
+- Superseded by [ADR026 - Stop returning event ids from commands](adr026-stop-returning-event-ids-from-commands.md), 2026-12-28: Command routes no longer return the ids of the events their command recorded.
 - Author: Moritz E. Beber
 
 ## Decision

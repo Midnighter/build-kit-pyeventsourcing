@@ -1,7 +1,8 @@
 # ADR019 - Take a creating command's id from the client in the body
 
 - Date: 2026-08-16
-- Status: ACCEPTED
+- Status: SUPERSEDED
+- Superseded by [ADR025 - Mint a creating command's id in the backend and verify client ids](adr025-mint-a-creating-commands-id-in-the-backend-and-verify-client-ids.md), 2026-12-28: The backend mints a creating command's id, and ids a client sends are verified.
 - Author: Moritz E. Beber
 
 ## Decision

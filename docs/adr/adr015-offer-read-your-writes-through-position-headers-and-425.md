@@ -2,6 +2,7 @@
 
 - Date: 2026-08-14
 - Status: ACCEPTED
+- Amended by [ADR027 - Report a command's position only in a response header](adr027-report-a-commands-position-only-in-a-response-header.md), 2026-12-31: Moves a command's position from the body into a header and renames the headers to X-Sequence-Position and X-Sequence-Position-AtLeast.
 - Author: Moritz E. Beber
 
 ## Decision

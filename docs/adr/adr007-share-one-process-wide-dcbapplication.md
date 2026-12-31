@@ -2,6 +2,7 @@
 
 - Date: 2026-08-11
 - Status: ACCEPTED
+- Amended by [ADR028 - Place each event processor where its state lives](adr028-place-each-event-processor-where-its-state-lives.md), 2026-12-28: Every processor over a durable store gets its own application from processor_app() instead of sharing the process-wide one.
 - Author: Moritz E. Beber
 
 ## Decision
