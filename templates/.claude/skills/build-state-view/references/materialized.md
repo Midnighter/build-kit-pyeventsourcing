@@ -116,7 +116,7 @@ takes a `tracking` argument for.
 
 ## Step 3 — Create `projection.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/projection.py`
+File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
 
 Five pieces live here: the view's abstract interface, its concrete
 implementation(s), the `Projection` that feeds it, a `{SliceName}Runner`, and the
@@ -544,7 +544,7 @@ identical either way:
 
 ## Step 4 — Create `routes.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/routes.py`
+File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
 
 The route depends on the **view**, not the application — the whole point of
 materializing is that a query never touches the event store. The view is created
@@ -563,7 +563,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, 
 
 from snake_case({ProjectName}).api import ApiModel
 from snake_case({ProjectName}).auth import require_dog_owner_self  # the slice's actor rule
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import (
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (
     {SliceName}View,
 )
 from snake_case({ProjectName}).view import (
@@ -715,7 +715,7 @@ from eventsourcing.domain import TaggedEvent
 from eventsourcing.persistence import Tracking
 
 from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import (
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (
     {EntryName},
     {SliceName}Projection,
     POPO{SliceName}View,
@@ -800,7 +800,7 @@ from fastapi.testclient import TestClient
 
 from snake_case({ProjectName}).application import {ProjectName}App
 from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import (
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (
     {SliceName}View,
 )
 
@@ -1016,11 +1016,11 @@ from fastapi import FastAPI
 
 from snake_case({ProjectName}).application import {ProjectName}App
 from snake_case({ProjectName}).projection import ProjectionSupervisor   # ADD
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import (  # ADD
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (  # ADD
     create_runner,
     create_view,
 )
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).routes import (      # ADD
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).routes import (      # ADD
     router as snake_case({SliceName})_router,
 )
 from snake_case({ProjectName}).telemetry import (
@@ -1230,7 +1230,9 @@ src/snake_case({ProjectName})/
     view.py                                               # SHARED RUNTIME — verified in Step 0; the position helpers routes.py imports
 src/snake_case({ProjectName})/snake_case({Context})/
     events.py                                             # shared event Decisions (add new types here; do not remove existing ones)
-src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/
+src/snake_case({ProjectName})/snake_case({Context})/slice/
+    __init__.py                                           # created by the context's first slice: header + one-line docstring
+src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py                                           # package marker
     projection.py                                         # View interface + POPO impl (+ Postgres impl only if deployed) + Projection + Runner + create_view() + create_runner()
     routes.py                                             # FastAPI router reading the view from request.state

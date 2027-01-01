@@ -16,7 +16,9 @@ Placeholders below follow the build skills: `{ProjectName}` is `[project] name` 
 
 ## Pre-commit compliance rules
 
-**A slice commit holds one slice and nothing else.** The `build-kit-commit-scope` hook checks every commit that touches a slice folder (`src/{package}/{context}/{slice}/`): no file outside that slice, its tests and the shared files the skills edit; no change to `pyproject.toml`, the lock files or the shared runtime; and an acceptance test per specification. When it rejects a file as out of scope, unstage it and commit it separately. Missing shared runtime goes first, as a `chore:`, and a command slice an automation has to build goes first too, as its own commit. `npx @eventmodelers/cli run-checks` runs the same checks before you stage.
+**A slice commit holds one slice and nothing else.** The `build-kit-commit-scope` hook checks every commit that touches a slice folder (`src/{package}/{context}/slice/{slice}/`): no file outside that slice, its tests and the shared files the skills edit; no change to `pyproject.toml`, the lock files or the shared runtime; and an acceptance test per specification. When it rejects a file as out of scope, unstage it and commit it separately. Missing shared runtime goes first, as a `chore:`, and a command slice an automation has to build goes first too, as its own commit. `npx @eventmodelers/cli run-checks` runs the same checks before you stage.
+
+**Slices never import each other, and shared runtime never imports a slice.** Only `main.py`, `health.py` and `worker.py` wire slices together, each importing the slices' routers or processors. The `hatch-architecture-check` hook runs the import contracts in `pyproject.toml`. They reject a slice that imports another slice, but catch a shared module importing a slice only when that makes an import cycle, so keep to the rule yourself.
 
 Every new Python module must satisfy these before it can be committed:
 
@@ -504,6 +506,7 @@ Run these for the slice you built:
 ```sh
 hatch run style:check
 hatch run types:check
+hatch run architecture:check
 hatch run acceptance-tests:run -- tests/acceptance/<context>/<slice> -q
 hatch run integration-tests:run -- tests/integration/<context>/test_<slice>.py -q
 ```

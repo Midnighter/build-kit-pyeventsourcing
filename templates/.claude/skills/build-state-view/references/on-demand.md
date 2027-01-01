@@ -25,7 +25,7 @@ Response model
 
 ## Step 3 — Create `projection.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/projection.py`
+File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
 
 Pick the consistency boundary tags first — see *Consistency boundary tags* in
 `SKILL.md`. For a single-entity read model, `tags=[]` is almost never right.
@@ -93,7 +93,7 @@ events are already filtered to that entity, so a handful of plain attributes on
 
 ## Step 4 — Create `routes.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/routes.py`
+File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
 
 ```python
 from typing import Annotated
@@ -103,7 +103,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 from snake_case({ProjectName}).api import ApiModel
 from snake_case({ProjectName}).application import {ProjectName}App, get_application
 from snake_case({ProjectName}).auth import require_dog_owner_self  # the slice's actor rule
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import {SliceName}View
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
 from snake_case({ProjectName}).view import (
     NOT_FOUND_RESPONSE,
     VIEW_RESPONSES,
@@ -215,7 +215,7 @@ from eventsourcing.dcb.gwt import given
 from eventsourcing.domain import TaggedEvent
 
 from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).projection import {SliceName}View
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
 
 # Reuse the same values for the entity id: the tag on `given()` events must
 # fall inside the view's consistency boundary or `when()` will not see them.
@@ -385,7 +385,7 @@ fixture stays anonymous so each test names the actor it speaks for.
 `include_router` line inside `create_app()`:
 
 ```python
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).routes import (
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).routes import (
     router as snake_case({SliceName})_router,
 )
 
@@ -448,7 +448,9 @@ src/snake_case({ProjectName})/
     view.py                                               # SHARED RUNTIME — verified in Step 0; the position helpers routes.py imports
 src/snake_case({ProjectName})/snake_case({Context})/
     events.py                                             # shared event Decisions (add new types here; do not remove existing ones)
-src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/
+src/snake_case({ProjectName})/snake_case({Context})/slice/
+    __init__.py                                           # created by the context's first slice: header + one-line docstring
+src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py                                           # package marker
     projection.py                                         # View Slice ONLY — no application class
     routes.py                                             # FastAPI router with GET endpoint

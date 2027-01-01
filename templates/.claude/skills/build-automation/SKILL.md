@@ -141,7 +141,7 @@ The command the automation fires is an ordinary state-change slice, and it is a
 **separate artifact** — not part of this slice's files-to-create tree. Build it with
 **build-state-change**, which creates
 `src/snake_case({ProjectName})/snake_case({Context})/events.py` and
-`src/snake_case({ProjectName})/snake_case({Context})/snake_case({CommandSliceName})/slice.py`,
+`src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({CommandSliceName})/slice.py`,
 then come back here. The automation reuses that `Slice` unchanged; the only difference
 is what invokes it.
 
@@ -164,7 +164,7 @@ Two automation-specific constraints that build-state-change will not tell you:
 
 ## Step 3 — Create `projection.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/projection.py`
+File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
 
 Four pieces live here: the view (its abstract interface plus a concrete
 implementation), the `Projection` that maintains it, and the two module-level factories
@@ -206,7 +206,7 @@ from snake_case({ProjectName}).snake_case({Context}).events import (
     {EmittedEventName},
     {TriggerEventName},
 )
-from snake_case({ProjectName}).snake_case({Context}).snake_case({CommandSliceName}).slice import (
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({CommandSliceName}).slice import (
     {CommandSliceName}Slice,
 )
 
@@ -1348,7 +1348,10 @@ src/snake_case({ProjectName})/
     main.py                           # EDITED, not created — view, supervisor registration, and health.py's router if this is the first supervisor
     health.py                         # SHARED RUNTIME — /livez + /readyz; create ONLY if this slice registers the project's first supervisor
 
-src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/
+src/snake_case({ProjectName})/snake_case({Context})/slice/
+    __init__.py                       # created by the context's first slice: header + one-line docstring
+
+src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py
     projection.py                     # view, projection, runner, create_view, create_runner
     slice.py                          # only if the model defines a failure event
@@ -1371,7 +1374,7 @@ slice** — it holds the one hand-written `__exit__` override that couples to pr
 If it already exists, import from it and change nothing.
 
 The command slice under
-`src/snake_case({ProjectName})/snake_case({Context})/snake_case({CommandSliceName})/` is
+`src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({CommandSliceName})/` is
 **not** listed here — it is build-state-change's artifact (Step 2), with its own tests.
 
 ---

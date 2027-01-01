@@ -121,7 +121,7 @@ Add each new event type to this module. Do NOT remove existing ones.
 
 ## Step 3 — Create `slice.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/slice.py`
+File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/slice.py`
 
 ### Choose the consistency boundary tags first
 
@@ -210,7 +210,7 @@ For the common per-entity case, tag scoping does the heavy lifting — you only 
 
 ## Step 4 — Create `routes.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/routes.py`
+File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
 
 ### Choose the address first
 
@@ -271,7 +271,7 @@ from snake_case({ProjectName}).api import ApiModel
 from snake_case({ProjectName}).application import {ProjectName}App, get_application
 from snake_case({ProjectName}).auth import require_licence_manager  # the slice's actor rule
 from snake_case({ProjectName}).command import CommandResponse
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).slice import {SliceName}Slice
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).slice import {SliceName}Slice
 
 router = APIRouter(tags=["licences"])  # the entity, pluralised — see step 5 above
 
@@ -358,7 +358,7 @@ import pytest
 from eventsourcing.dcb.gwt import given
 from eventsourcing.domain import TaggedEvent
 
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).slice import {SliceName}Slice
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).slice import {SliceName}Slice
 from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
 
 # Reuse the same values for the entity id: the tag on `given()` events must
@@ -476,7 +476,7 @@ The rules:
 **Mandatory for every slice.** In `src/snake_case({ProjectName})/main.py`, add the import and the `include_router` line inside `create_app()`:
 
 ```python
-from snake_case({ProjectName}).snake_case({Context}).snake_case({SliceName}).routes import (
+from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).routes import (
     router as snake_case({SliceName})_router,
 )
 
@@ -539,7 +539,9 @@ src/snake_case({ProjectName})/
     application.py                                        # SHARED RUNTIME — verified in Step 0; NOT edited by a slice
 src/snake_case({ProjectName})/snake_case({Context})/
     events.py                                             # add new event `Decision` here (shared across slices)
-src/snake_case({ProjectName})/snake_case({Context})/snake_case({SliceName})/
+src/snake_case({ProjectName})/snake_case({Context})/slice/
+    __init__.py                                           # created by the context's first slice: header + one-line docstring
+src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py                                           # package marker
     slice.py                                              # Slice subclass ONLY — no application class
     routes.py                                             # FastAPI router with POST endpoint

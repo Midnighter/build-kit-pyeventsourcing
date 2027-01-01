@@ -25,19 +25,26 @@ const NEW_FILES_ONLY = [
 // lane, but creating the module is a `chore:`.
 const EDITS_ONLY = [/^src\/[^/]+\/auth\.py$/];
 
-// Captures the {context}/{slice} segment so files from two different slices
+// Captures the context and slice segments so files from two different slices
 // in one commit can be told apart — SLICE_PATTERN alone only proves a path is
 // *inside some* slice folder, not which one.
-const SLICE_KEY_PATTERN = /^src\/[^/]+\/([^/]+\/[^/]+)\//;
+const SLICE_KEY_PATTERN = /^src\/[^/]+\/([^/]+)\/slice\/([^/]+)\//; // pyeventsourcing: slice sub-package
+
+// pyeventsourcing: the key is {context}/{slice}, as in the test paths.
+function sliceKeyOf(p) {
+  const m = p.match(SLICE_KEY_PATTERN);
+  return m && `${m[1]}/${m[2]}`;
+}
 
 // pyeventsourcing: a slice's tests live outside its folder, and its context holds events.py.
 function belongsToSlice({ status, path: p }, sliceKey) {
   const [context, slice] = sliceKey.split('/');
   const inPackage = p.replace(/^src\/[^/]+\//, 'src/');
   return (
-    inPackage.startsWith(`src/${sliceKey}/`) ||
+    inPackage.startsWith(`src/${context}/slice/${slice}/`) ||
     inPackage === `src/${context}/events.py` ||
     (inPackage === `src/${context}/__init__.py` && status === 'A') || // a new context
+    (inPackage === `src/${context}/slice/__init__.py` && status === 'A') || // its first slice
     p.startsWith(`tests/acceptance/${sliceKey}/`) ||
     p === `tests/integration/${context}/test_${slice}.py` ||
     p === `tests/unit/${context}/test_${slice}.py` ||
@@ -52,8 +59,8 @@ module.exports = {
 
     const sliceKeys = new Set();
     for (const { path: p } of ctx.changes) {
-      const m = p.match(SLICE_KEY_PATTERN);
-      if (m) sliceKeys.add(m[1]);
+      const key = sliceKeyOf(p);
+      if (key) sliceKeys.add(key);
     }
     const primarySlice = [...sliceKeys].sort()[0];
 
@@ -64,11 +71,11 @@ module.exports = {
       if (status === 'M' && EDITS_ONLY.some((r) => r.test(p))) continue;
       if (belongsToSlice(change, primarySlice)) continue;
 
-      const m = p.match(SLICE_KEY_PATTERN);
+      const key = sliceKeyOf(p);
       violations.push({
         path: p,
-        reason: m
-          ? `touches slice "${m[1]}" but this commit's scope is "${primarySlice}" — split into separate commits`
+        reason: key
+          ? `touches slice "${key}" but this commit's scope is "${primarySlice}" — split into separate commits`
           : `not part of slice "${primarySlice}" and not a documented exception — commit it separately`,
       });
     }

@@ -21,7 +21,7 @@
 // `ctx` passed to every check:
 //   changes        [{status, path}] — changed files (git status letter + path);
 //                  all uncommitted changes by default, staged-only with --staged
-//   touchesSlice    true — this commit touches src/{package}/{context}/{slice}/**
+//   touchesSlice    true — this commit touches src/{package}/{context}/slice/{slice}/**
 //                   (the runner already gates on this before loading checks)
 //   repoRoot        absolute path to this project's own root (process.cwd()) —
 //                   not the outer git repo's top-level when this project is a
@@ -37,7 +37,7 @@ const { execSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-const SLICE_PATTERN = /^src\/[^/]+\/[^/]+\/[^/]+\//; // pyeventsourcing: package/context/slice
+const SLICE_PATTERN = /^src\/[^/]+\/[^/]+\/slice\/[^/]+\//; // pyeventsourcing: package/context/slice/name
 
 // pyeventsourcing: core.quotePath=false, or git escapes a path with a non-ASCII context name
 // (.build-kit/.slices/<contextName>/) and no pattern matches it.
