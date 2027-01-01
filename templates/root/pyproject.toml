@@ -27,27 +27,28 @@ classifiers = [
 ]
 keywords = []
 dependencies = [
-    "eventsourcing[pydantic,postgres,umadb] ==10.0.0a7",
-    # 0.4.5 imports names that 10.0.0a7 does not have, yet still allows it, and
-    # 0.4.4 calls a read API that umadb 0.8 removed. compose runs a 0.7 server.
-    "eventsourcing-umadb ==0.4.4",
-    "umadb ==0.7.7",
-    "psycopg[binary] ~=3.3",
-    "fastapi",
-    "opentelemetry-api",
-    "uvicorn[standard]",
+    # These three versions move together, and must match the umadb server image
+    # in `compose.yaml`.
+    "eventsourcing[pydantic,postgres,umadb] ==10.0.0b5",
+    "eventsourcing-umadb ==0.5.0b13",
+    "umadb ==0.8.7",
+    "psycopg[binary] ==3.3.11",
+    "fastapi ==0.170.9",
+    "opentelemetry-api ==1.46.2",
+    "uvicorn[standard] ==0.58.0",
 ]
 
 [project.optional-dependencies]
 telemetry = [
-    "opentelemetry-sdk",
-    "opentelemetry-instrumentation-fastapi",
-    "opentelemetry-exporter-otlp-proto-grpc",
+    "opentelemetry-sdk ==1.46.2",
+    "opentelemetry-instrumentation-fastapi ==0.67b2",
+    "opentelemetry-exporter-otlp-proto-grpc ==1.46.2",
 ]
 
 [dependency-groups]
 style = ["pydoclint", "ruff"]
-types = ["pyrefly"]
+types = ["pyrefly ==1.5.3"]
+architecture = ["import-linter ==2.18"]
 docs = [
     "mkdocs-material ~=9.5",
     "mkdocstrings[python] ~=1.0",
@@ -132,6 +133,26 @@ check-return-types = false
 check-yield-types = false
 exclude = "_version.py"
 
+[tool.importlinter]
+root_package = "TODO"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Vertical slices must be strictly independent."
+type = "independence"
+modules = ["TODO.*.slice.*"]
+
+[[tool.importlinter.contracts]]
+name = "The entrypoints may depend on everything else, but not vice versa."
+type = "protected"
+protected_modules = ["TODO.health", "TODO.main", "TODO.worker"]
+allowed_importers = ["TODO.health", "TODO.main", "TODO.worker"]
+
+[[tool.importlinter.contracts]]
+name = "Sibling modules must not import each other in a cycle."
+type = "acyclic_siblings"
+ancestors = ["TODO"]
+
 ################################################################################
 # Hatch Environments
 ################################################################################
@@ -162,7 +183,7 @@ features = []
 
 [tool.hatch.envs.dev]
 description = """Development environment."""
-dependency-groups = ["style", "types", "docs", "tests", "integration"]
+dependency-groups = ["style", "types", "architecture", "docs", "tests", "integration"]
 extra-dependencies = ["pre-commit", "fastapi-cli[standard]"]
 features = ["telemetry"]
 
@@ -200,6 +221,13 @@ features = ["telemetry"]
 
 [tool.hatch.envs.types.scripts]
 check = ["pyrefly check src/TODO"]
+
+[tool.hatch.envs.architecture]
+description = """Check the import contracts of the codebase."""
+dependency-groups = ["architecture"]
+
+[tool.hatch.envs.architecture.scripts]
+check = "lint-imports --show-timings"
 
 [tool.hatch.envs.docs]
 description = """Build or serve the documentation."""

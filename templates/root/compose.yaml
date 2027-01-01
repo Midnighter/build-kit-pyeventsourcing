@@ -4,11 +4,11 @@ services:
       context: .
       dockerfile: Dockerfile.development
     container_name: TODO
-    environment:
+    environment: &app-environment
       # The DCB application reads its settings with its context name as a prefix,
       # which puts its events in UmaDB.
       TODO_PERSISTENCE_MODULE: "eventsourcing_umadb"
-      UMADB_URI: "http://eventstore:50051"
+      UMADB_URL: "http://eventstore:50051"
       OTEL_SERVICE_NAME: TODO
       OTEL_EXPORTER_OTLP_ENDPOINT: http://observability:4317
       # Each materialized view reads its settings with its projection name as a
@@ -22,7 +22,7 @@ services:
       POSTGRES_USER: TODO
       POSTGRES_PASSWORD: secret
       # Bounds /readyz, not just connection setup. This value becomes the pool's
-      # checkout timeout, and `max_tracking_id` — the call the readiness probe
+      # checkout timeout, and `max_tracked_position` — the call the readiness probe
       # makes — wraps it in an internal `@retry(max_attempts=10, wait=0.2)`, so
       # the probe's worst case is this number times ten. At the 30s default a
       # readiness check against a stopped Postgres measured 2m01s: far past the
@@ -76,8 +76,27 @@ services:
       eventstore:
         condition: service_started
 
+  # Runs the event processors whose state is durable, next to the API. It serves
+  # no HTTP and has no reloader: restart it after editing a processor, and
+  # rebuild the image after changing dependencies.
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.development
+    container_name: TODO-worker
+    environment: *app-environment
+    command: ["python", "-m", "TODO.worker"]
+    restart: unless-stopped
+    volumes:
+      - .:/app
+    depends_on:
+      projections:
+        condition: service_healthy
+      eventstore:
+        condition: service_started
+
   eventstore:
-    image: umadb/umadb:0.7.5
+    image: umadb/umadb:0.8.7
     container_name: TODO-eventstore
     command: ["--listen", "0.0.0.0:50051", "--db-path", "/data"]
     volumes:
