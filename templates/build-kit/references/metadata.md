@@ -27,7 +27,6 @@ code-generation time, never carried separately.
 | `snake_case({ProjectName})` | the single top-level package under `src/` — **confirm it on disk** rather than deriving a name that is not there | `my_project` |
 | `{ProjectAuthor}` | `name` from `[project] authors` — copy the exact spelling already used by existing modules | `A. N. Author` |
 | `{YYYY}` | the current year, matching the headers on existing modules | `2026` |
-| `{SliceName}` | the slice title in PascalCase — only used by the automation snippet in §2 | `RegisterDog` |
 | `{GetPath}` | any GET route the app already serves; `/livez` once a supervisor exists — it is the cheapest, making no store call | `/livez` |
 | `{CommandPath}` | any POST route that runs a command through `do()` | `/dogs/register` |
 | `{CommandBody}` | a valid request body for that route | `{"dogId": "DOG-2026-0042", "name": "Rex", "kennelLimit": 2}` (camelCase, as in the API) |
@@ -59,7 +58,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from eventsourcing.domain import get_metadata_from_context, put_metadata_in_context
+from eventsourcing import get_metadata, set_metadata
 from starlette.datastructures import Headers, MutableHeaders
 
 if TYPE_CHECKING:
@@ -136,17 +135,17 @@ def command_metadata() -> Iterator[None]:
     work. `correlation_id` is seeded only when absent, so the id put in context
     by `MetadataMiddleware` — or inherited by an automation from its triggering
     event — survives untouched. `causation_id` is never seeded here: a command
-    reaching this point directly has no causing event, and an automation has
-    already supplied one.
+    reaching this point directly has no causing event, and in an automation the
+    `EventProcessor` has already supplied one.
 
     Yields:
         None, for the duration of the seeded metadata.
 
     """
     metadata = {CREATED_AT_KEY: created_at()}
-    if CORRELATION_ID_KEY not in get_metadata_from_context():
+    if CORRELATION_ID_KEY not in get_metadata():
         metadata[CORRELATION_ID_KEY] = new_correlation_id()
-    with put_metadata_in_context(metadata):
+    with set_metadata(metadata):
         yield
 
 
@@ -193,7 +192,7 @@ class MetadataMiddleware:
                 MutableHeaders(scope=message)[CORRELATION_ID_HEADER] = correlation_id
             await send(message)
 
-        with put_metadata_in_context({CORRELATION_ID_KEY: correlation_id}):
+        with set_metadata({CORRELATION_ID_KEY: correlation_id}):
             await self.app(scope, receive, send_with_correlation_id)
 ```
 
@@ -215,16 +214,21 @@ from snake_case({ProjectName}).telemetry import command_span
 
 
 class {ProjectName}App(DcbApplication):
-    def do(self, s: TSlice) -> TSlice:
+    ...                                       # the `@overload`s of `do()`
+
+    def do(
+        self,
+        s: GenericCommandSlice[Decision] | GenericQuerySlice[Any],
+    ) -> int | GenericQuerySlice[Any]:
         with command_metadata(), command_span(s):
-            ...            # the existing body, unchanged
-            return s
+            return super().do(s)
 ```
 
 `command_metadata()` goes **outermost**, so `command_span` can read the `correlation_id`
 off the context and set it as a span attribute. `do()` is the single choke point every
-command and replay passes through, which makes it the fallback seed for every non-HTTP
-entry point: `drain()`, scripts, and the test suites.
+route command and replay passes through, which makes it the fallback seed for every
+non-HTTP entry point that calls it: scripts and the test suites. An automation does not
+call `do()`.
 
 ### `src/snake_case({ProjectName})/main.py`
 
@@ -241,37 +245,13 @@ def create_app() -> FastAPI:
     return app
 ```
 
-### Inside an automation's `Projection`
+### Inside an automation's policy
 
-An automation is the one place that seeds `causation_id`, and it does so from the
-triggering envelope's uuid — never from anything a client sent. The ids are stored on the
-ledger entry rather than derived at command time, because `drain()` runs with no envelope
-in hand:
-
-```python
-from snake_case({ProjectName}).metadata import CAUSATION_ID_KEY, CORRELATION_ID_KEY
-
-
-def _causation_metadata(entry: {SliceName}Entry) -> dict[str, str]:
-    metadata = {}
-    if entry.correlation_id is not None:
-        metadata[CORRELATION_ID_KEY] = entry.correlation_id
-    if entry.causation_id is not None:
-        metadata[CAUSATION_ID_KEY] = entry.causation_id
-    return metadata
-
-
-    def _fire(self, entry: {SliceName}Entry) -> None:
-        try:
-            with put_metadata_in_context(_causation_metadata(entry)):
-                self._command(entry)
-        except Exception as error:
-            ...
-```
-
-Both call sites — `process_event` and `drain()` — then pass an entry and nothing else, so
-a retry is recorded as the same causal step rather than a new cause. See
-`.claude/skills/build-automation/SKILL.md` for the full projection.
+Nothing to write. The library's `EventProcessor` sets `correlation_id` from the trigger
+event and `causation_id` to the trigger's `event_id` while the policy handles it, so the
+events an automation records join the trigger's flow. A trigger without a
+`correlation_id` passes on neither. The processor does not set `created_at`, which only
+`command_metadata()` seeds.
 
 ---
 
@@ -291,7 +271,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
-from eventsourcing.domain import get_metadata_from_context, put_metadata_in_context
+from eventsourcing import get_metadata, set_metadata
 
 from snake_case({ProjectName}).metadata import (
     CORRELATION_ID_KEY,
@@ -365,7 +345,7 @@ def test_created_at_is_utc_and_parses():
 def test_command_metadata_seeds_a_correlation_id_when_absent():
     """A command reaching `do()` with no ambient flow starts one."""
     with command_metadata():
-        metadata = get_metadata_from_context()
+        metadata = get_metadata()
 
     assert UUID(metadata[CORRELATION_ID_KEY])
     assert metadata[CREATED_AT_KEY]
@@ -375,12 +355,12 @@ def test_command_metadata_preserves_an_existing_correlation_id():
     """
     An inherited flow survives, which is the whole point of seeding here.
 
-    Both the HTTP middleware and an automation put a `correlation_id` in
-    context before `do()` runs. Overwriting it would re-root every command
-    into its own flow and silently undo the propagation.
+    Both the HTTP middleware and an automation's `EventProcessor` put a
+    `correlation_id` in context before a command runs. Overwriting it would
+    re-root every command into its own flow and silently undo the propagation.
     """
-    with put_metadata_in_context({CORRELATION_ID_KEY: "corr-1"}), command_metadata():
-        metadata = get_metadata_from_context()
+    with set_metadata({CORRELATION_ID_KEY: "corr-1"}), command_metadata():
+        metadata = get_metadata()
 
     assert metadata[CORRELATION_ID_KEY] == "corr-1"
 
@@ -395,10 +375,10 @@ def test_command_metadata_refreshes_created_at():
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
 
     with (
-        put_metadata_in_context({CREATED_AT_KEY: epoch.isoformat()}),
+        set_metadata({CREATED_AT_KEY: epoch.isoformat()}),
         command_metadata(),
     ):
-        stamped = get_metadata_from_context()[CREATED_AT_KEY]
+        stamped = get_metadata()[CREATED_AT_KEY]
 
     assert datetime.fromisoformat(stamped) > epoch
 
@@ -408,7 +388,7 @@ def test_command_metadata_restores_the_context_on_exit():
     with command_metadata():
         pass
 
-    assert get_metadata_from_context() == {}
+    assert get_metadata() == {}
 ```
 
 ---
@@ -429,10 +409,11 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from eventsourcing.domain import get_metadata_from_context
+from eventsourcing import get_metadata
 from fastapi import FastAPI, status
 from fastapi.testclient import TestClient
 
+from snake_case({ProjectName}).api import POSITION_HEADER
 from snake_case({ProjectName}).metadata import (
     CORRELATION_ID_HEADER,
     CORRELATION_ID_KEY,
@@ -489,7 +470,7 @@ def test_the_correlation_id_reaches_the_route_handler() -> None:
 
     @app.get("/metadata")
     async def read_metadata() -> dict[str, str]:
-        return get_metadata_from_context()
+        return get_metadata()
 
     with TestClient(app) as standalone:
         body = standalone.get(
@@ -512,8 +493,9 @@ def test_a_command_records_the_requests_correlation_id(
     )
 
     assert response.status_code == status.HTTP_201_CREATED, response.text
-    event_id = UUID(response.json()["eventIds"][0])
-    recorded = next(env for env in dcb_app.events.read() if env.uuid == event_id)
+    # The response names no events, so read back the one at the position it reports.
+    position = int(response.headers[POSITION_HEADER])
+    recorded = next(dcb_app.events.read(after=position - 1))
     assert recorded.metadata[CORRELATION_ID_KEY] == "corr-1"
     assert recorded.metadata[CREATED_AT_KEY]
     # A root command has no causing *event*, and minting an id that resolves to

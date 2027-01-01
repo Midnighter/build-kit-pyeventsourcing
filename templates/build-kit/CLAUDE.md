@@ -43,36 +43,38 @@ Every new Python module must satisfy these before it can be committed:
 
 ## Observability
 
-OpenTelemetry covers three seams the library gives no help with: the command path, the event store, and the projection threads — where a failure is silent by construction (a dead processing thread leaves a view quietly stale). All four hooks below are plain public methods or attributes; **nothing here monkeypatches the library.**
+OpenTelemetry covers three seams the library gives no help with: the command path, the event store, and the projection threads — where a failure is silent by construction (a dead processing thread leaves a view quietly stale). All five hooks below are plain public methods or attributes; **nothing here monkeypatches the library.**
 
 - **`src/snake_case({ProjectName})/telemetry.py` is shared runtime, written once at *First-time project setup*.** The module and its tests are in **`.build-kit/references/telemetry.md`** — copy them from there rather than deriving them from the bullets below, which are the *why*, not the source. If you are building a slice in an existing project and this file is missing, that project was set up incompletely: create it and its wiring first, commit as a `chore:`, then build the slice. Never write it per-slice, and never skip a slice's instrumentation because it is absent. Its contract:
   - `configure_telemetry()` — idempotent; called once from `create_app()`. Installs an SDK **only** when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and `OTEL_TRACES_EXPORTER` is not `none`. Honour the standard `OTEL_*` variables; do not invent project-specific ones.
-  - `command_span(slice_)` — used by `{ProjectName}App.do`.
-  - `consumer_span(envelope, name)` — used by `Projection.process_event`.
+  - `command_span(slice_)` — used by `{ProjectName}App.do`, and by an automation's `policy()` around `execute()`.
+  - `save_span(perspective, tracking)` — used by `{ProjectName}App.save`.
+  - `consumer_span(envelope, name)` — used by a view policy's `process_event` and an automation's `policy()`.
   - `instrument_recorder(app)` — wraps `app.recorder.append`/`.read` at the instance level. Call it **after** `{ProjectName}App()` is constructed; `recorder` is set in `__init__`.
 - **Off by default, and that is a no-op tracer, not a cheat.** With no endpoint configured no `TracerProvider` is ever installed and `get_tracer()` returns a proxy to `NoOpTracer` — no exporter threads, no network, no I/O. It is *not* literally free: every no-op span still does one `contextvars` attach/detach. Cheap enough to leave in hot paths, not cheap enough to claim "zero overhead".
-- **`application.py` gains exactly one override: `do()`.** This is the single documented exception to *"`application.py` is never edited"* — and it is written **once**, not per slice. Adding a slice still touches `main.py` only. That override already exists to capture command outcomes (see *Command outcomes*); the span wraps its whole body, including `save()`, because `trigger_event` fires inside `execute()`.
+- **`application.py` gains exactly two written-once overrides: `do()` and `save()`.** These are the only exceptions to *"`application.py` is never edited"* — and they are written **once**, not per slice. Adding a slice still touches `main.py` only. `do()` runs the library's `do()` inside `command_metadata()` and `command_span`, because `trigger_event` fires inside `execute()`. `save()` runs the library's `save()` inside `save_span`, which is what covers an automation's append: its processor calls `save()` and never `do()`.
+- **Every save gets a span**, named `save {SliceName}`, or `checkpoint {processor}` when a processor saves only its tracking position. The library's `do()` calls `self.save()`, so a route's save span is a child of its command span; a processor's save roots a trace of its own, joined to its consumer span by `correlation_id`.
 - **`do()` serves commands and on-demand view replays both, so dispatch the span name.** `isinstance(s, CommandSlice)` gets a command span; anything else is a replay. A blanket `command_span` around `do()` mislabels every on-demand view query.
-- **Trace context travels in `TaggedEvent.metadata`, via `put_metadata_in_context`** — never by mutating events one at a time. `metadata` defaults from a contextvar, so every event constructed inside that block inherits the `traceparent` automatically, and it round-trips through the store (a `jsonb` column under Postgres) to reach the consumer.
+- **Trace context travels in `Tagged.metadata`, via `set_metadata`** — never by mutating events one at a time. `metadata` defaults from a contextvar, so every event constructed inside that block inherits the `traceparent` automatically, and it round-trips through the store (a `jsonb` column under Postgres) to reach the consumer.
 - **Only write `traceparent` when the carrier is non-empty after `inject()`.** Under a no-op tracer the span context is invalid and `inject()` writes nothing; don't turn that into a `{"traceparent": None}` entry.
-- **On extract, guard `span_ctx.is_valid` before building a `Link`.** Events written while telemetry was off carry no traceparent, and events replayed by `drain()` may link to traces already outside the retention window — neither is a bug.
-- **`process_event` spans are links, never children.** Two independent reasons: the producing span ended long before (often minutes), and `BaseProjectionRunner`'s processing thread is a bare `threading.Thread`, which does **not** inherit contextvars — so ambient propagation is not merely wrong here, it is impossible. Use `SpanKind.CONSUMER` with a `Link`, per the OTel messaging conventions for temporally decoupled producers and consumers.
+- **On extract, guard `span_ctx.is_valid` before building a `Link`.** Events written while telemetry was off carry no traceparent, and events replayed after a processor restarts may link to traces already outside the retention window — neither is a bug.
+- **Consumer spans are links, never children.** Two independent reasons: the producing span ended long before (often minutes), and `EventProcessor`'s processing thread is a bare `threading.Thread`, which does **not** inherit contextvars — so ambient propagation is not merely wrong here, it is impossible. Use `SpanKind.CONSUMER` with a `Link`, per the OTel messaging conventions for temporally decoupled producers and consumers.
 - **Instrumentation must never swallow an exception.** A span context manager that suppresses is the blanket `try/except` around `process_event` wearing a different hat: it advances past a poison event and diverges the view from the log permanently while `/livez` and `/readyz` both still report 200. Record the exception on the span and **re-raise**, so the supervisor still sees the thread die.
-- **Guard `None` in metrics.** `recorder.head()` and `max_tracking_id()` both return `int | None`. Before a projection has processed anything its lag is *undefined*, not zero — skip the observation rather than reporting a fake backlog.
-- **Both spans set a `correlation_id` attribute** — `command_span` off the context, `consumer_span` off the envelope, since the projection thread inherits no contextvars. That makes traces and the event log **joinable in both directions** without either becoming the other's source of truth. See *Event metadata*.
+- **Guard `None` in metrics.** `recorder.head()` and `max_tracked_position()` both return `int | None`. Before a projection has processed anything its lag is *undefined*, not zero — skip the observation rather than reporting a fake backlog.
+- **All three spans set a `correlation_id` attribute** — `command_span` and `save_span` off the context, `consumer_span` off the envelope, since the `EventProcessor` thread inherits no contextvars. That makes traces and the event log **joinable in both directions** without either becoming the other's source of truth. See *Event metadata*.
 - **`opentelemetry-api` is a required dependency; only the *SDK* belongs to the `telemetry` extra, and the `dev` env alone.** Split them deliberately: `telemetry.py` and the `do()` override import from the API at module scope, so an API that is merely optional breaks every suite at import time — the no-op path is an API-level proxy to `NoOpTracer` and still needs the API installed. Put `opentelemetry-api` in `[project] dependencies` and **not** in the extra as well; listing it in both lets the extra pin or reinstall it independently of the base requirement. The extra holds sdk/exporter/instrumentation only. The test suites deliberately do not install *that*, so they exercise the no-op path. Don't add the SDK to a test env to assert on spans; construct an in-memory provider inside the test instead.
 
 ## Event metadata
 
-Every recorded event carries three general-purpose keys in `TaggedEvent.metadata`: `correlation_id` (the flow it belongs to), `causation_id` (the event that caused it), and `created_at` (when the unit of work that wrote it ran). They ride on the **envelope, not the `Decision`**, so adding them changes no event schema and needs no migration.
+Every recorded event carries three general-purpose keys in `Tagged.metadata`: `correlation_id` (the flow it belongs to), `causation_id` (the event that caused it), and `created_at` (when the unit of work that wrote it ran). They ride on the **envelope, not the `Decision`**, so adding them changes no event schema and needs no migration.
 
 - **`src/snake_case({ProjectName})/metadata.py` is shared runtime, written once at *First-time project setup*.** The module and its tests are in **`.build-kit/references/metadata.md`** — copy them from there rather than deriving them from the bullets below, which are the *why*, not the source. Same repair rule as `telemetry.py`: a project missing it was set up incompletely, so create it and its wiring first and commit as a `chore:`.
-- **Metadata is seeded centrally, at two places — three once a project has actors.** `MetadataMiddleware` puts a `correlation_id` in context per HTTP request; `{ProjectName}App.do` seeds `created_at` always, and `correlation_id` only when absent; and, in a project with `auth.py`, the auth dependency seeds the caller's `principal_id`/`principal_type` (see *Authentication and authorisation*). Each is the only place that knows its fact — the request, the unit of work, the caller. **Slices and routes never touch metadata** — a slice that reaches for it is a slice that will disagree with the next one.
+- **Metadata is seeded centrally, at two places — three once a project has actors.** `MetadataMiddleware` puts a `correlation_id` in context per HTTP request; `{ProjectName}App.do` seeds `created_at` always, and `correlation_id` only when absent; and, in a project with `auth.py`, the auth dependency seeds the caller's `principal_id`/`principal_type` (see *Authentication and authorisation*). Each is the only place that knows its fact — the request, the unit of work, the caller. An automation's events get their `correlation_id` and `causation_id` from the library's `EventProcessor`, which takes both from the trigger. **Slices and routes never touch metadata** — a slice that reaches for it is a slice that will disagree with the next one.
 - **`MetadataMiddleware` must be pure ASGI, not `BaseHTTPMiddleware`.** The latter runs the endpoint in a separate anyio task, so a contextvar set in its `dispatch` never reaches the route and the metadata silently arrives empty. This is the single most likely way to ship a `correlation_id` that is always freshly minted and never the client's.
 - **A client-supplied `correlation_id` is sanitised, never trusted.** It lands in a `jsonb` column, the logs, and a response header, so bound it and reject control characters. Replace an unusable one outright rather than truncating: a stored id is then either exactly what the client sent or one we minted, never a mangled prefix of the two.
-- **`causation_id` is derived locally, always, and is never accepted from a client.** The invariant it buys is that every `causation_id` resolves to an event uuid in our own log. That is also why a **root command carries no `causation_id` at all**: an HTTP command has no causing *event*, and minting an id that resolves to nothing would break exactly the invariant that justified rejecting the client's. A root is still unambiguous — `correlation_id` present, `causation_id` absent.
+- **`causation_id` is derived locally, always, and is never accepted from a client.** The invariant it buys is that every `causation_id` resolves to an event id in our own log. That is also why a **root command carries no `causation_id` at all**: an HTTP command has no causing *event*, and minting an id that resolves to nothing would break exactly the invariant that justified rejecting the client's. A root is still unambiguous — `correlation_id` present, `causation_id` absent.
 - **`created_at` uses explicit UTC, not the library's `datetime_now_with_tzinfo()`.** That honours `TZINFO_TOPIC`, and the timestamp on a permanent log record should not be reconfigurable by an environment variable set for unrelated reasons. It is stamped per command, not per flow: an automation's command is a later unit of work than the trigger that caused it.
-- **This is not a substitute for `traceparent`, and does not replace it.** They differ in lifetime (permanent versus the collector's retention window), in availability (always versus off unless an exporter is configured — every test env runs a no-op tracer), and in granularity (`causation_id` is a stored event's uuid, so it cannot be derived from a span id). Keep both, and make them **joinable** via the span attribute described under *Observability*.
+- **This is not a substitute for `traceparent`, and does not replace it.** They differ in lifetime (permanent versus the collector's retention window), in availability (always versus off unless an exporter is configured — every test env runs a no-op tracer), and in granularity (`causation_id` is a stored event's id, so it cannot be derived from a span id). Keep both, and make them **joinable** via the span attribute described under *Observability*.
 - **Metadata is not queryable and is not part of the append condition.** `DcbQueryItem` is `types + tags` only. Any dedup or idempotency keyed on metadata can only ever be read-then-write, with a race window. The DCB-native way to make a command idempotent is a `command:<key>` tag inside `consistency_boundary()`, not a metadata lookup.
 - **Adding a key later — `source`, a tenant id — is a one-line change in `metadata.py` and nowhere else.** If a proposed key needs edits in a slice, it is in the wrong place. `principal_id`/`principal_type` were added exactly that way.
 
@@ -107,7 +109,7 @@ nothing else legitimately has no `auth.py`.
   dependency runs in the threadpool on a **copied** context, so a contextvar set there never
   reaches the route — and nothing fails: the request still answers 201 and the events are
   simply recorded with no principal, silently and unrecoverably. The `with
-  put_metadata_in_context(...): yield principal` form also restores the context on the way
+  set_metadata(...): yield principal` form also restores the context on the way
   out, which a plain `async def` returning a value cannot. Same class of mistake as
   `BaseHTTPMiddleware` under *Event metadata*, and it deserves the same standing regression
   test: assert on the **recorded event's** metadata, not on the response code.
@@ -183,14 +185,16 @@ Each is written **once** per project and is never a per-slice artefact. The last
 
 `health.py` holds the `/livez` and `/readyz` routes, and the slice that registers the **first** supervisor adds it, whatever that slice's type. The routes have nothing to report until a supervisor exists, and a supervisor without them is a projection that can die unobserved. See *Supervising projections* → *The `/livez` and `/readyz` routes*.
 
-The order below matters: `command.py` imports `ApiModel` from `api.py` (as every slice's `routes.py` does later), `telemetry.py` imports `CommandSlice` from `command.py` and `CORRELATION_ID_KEY` from `metadata.py`, `application.py` imports `command_metadata` from `metadata.py` and `command_span` from `telemetry.py`, `main.py` imports `MetadataMiddleware` from `metadata.py`, and `view.py` imports `{ProjectName}App` from `application.py`. `metadata.py` imports nothing of the project's own, which is why it can come this early. When `auth.py` arrives later it imports its two key constants from `metadata.py` too, and the slices' `routes.py` modules import their `require_*` dependency from it.
+The order below matters: `command.py` imports `POSITION_HEADER` from `api.py` (every slice's `routes.py` later imports `ApiModel` from it), `telemetry.py` imports `CORRELATION_ID_KEY` from `metadata.py` (and `CommandSlice` from `eventsourcing.pydantic`, not from `command.py`), `application.py` imports `command_metadata` from `metadata.py` and `command_span` and `save_span` from `telemetry.py`, `main.py` imports `MetadataMiddleware` from `metadata.py`, and `view.py` imports `POSITION_HEADER` from `api.py` and `{ProjectName}App` from `application.py`. `metadata.py` imports nothing of the project's own, which is why it can come this early. When `auth.py` arrives later it imports its two key constants from `metadata.py` too, and the slices' `routes.py` modules import their `require_*` dependency from it.
 
 1. **Resolve every `TODO` placeholder in `pyproject.toml`.** `grep -n TODO pyproject.toml` to find them all: `[project] name`, `description`, `authors`; `packages = ["src/TODO"]` and `version-file = "src/TODO/_version.py"`; `[tool.coverage.paths] source`/`omit`; `[tool.ruff] exclude`; `[tool.ruff.lint.isort] known-first-party`; `pyrefly check src/TODO`; `[tool.importlinter] root_package` and the contracts' `modules`, `protected_modules`, `allowed_importers` and `ancestors`; `[tool.fastapi] entrypoint` and the `openapi` script's `TODO.main`; and the four `--cov=TODO` occurrences in the `unit-tests`/`acceptance-tests`/`integration-tests`/`documentation-tests` scripts. Never create `src/snake_case({ProjectName})/_version.py` by hand — `hatch-vcs` generates it at build time and it's gitignored.
 2. **Create `src/snake_case({ProjectName})/__init__.py`** — copyright header plus a one-line module docstring naming the package.
-3. **Create `src/snake_case({ProjectName})/api.py`** — the base of every request and response body, which gives each field its camelCase name in the API. See *API names* below.
+3. **Create `src/snake_case({ProjectName})/api.py`** — the base of every request and response body, which gives each field its camelCase name in the API, and the name of the position header that commands and views share. See *API names* below.
    ```python
    from pydantic import BaseModel, ConfigDict
    from pydantic.alias_generators import to_camel
+
+   POSITION_HEADER = "X-Sequence-Position"
 
 
    class ApiModel(BaseModel):
@@ -202,82 +206,93 @@ The order below matters: `command.py` imports `ApiModel` from `api.py` (as every
            validate_by_alias=True,
        )
    ```
-4. **Create `src/snake_case({ProjectName})/command.py`** — the base class every state-change slice inherits and the outcome it carries. See *Command outcomes* below for why each field exists.
+4. **Create `src/snake_case({ProjectName})/command.py`** — what every command route declares in the OpenAPI spec. State-change slices subclass the library's `eventsourcing.pydantic.CommandSlice` directly, so there is no base class here. See *Command outcomes* below.
    ```python
-   from typing import ClassVar, NamedTuple
-   from uuid import UUID  # noqa: TC003
+   from typing import Any
 
-   from eventsourcing.pydantic import Slice
+   from fastapi import status
 
-   from snake_case({ProjectName}).api import ApiModel
+   from snake_case({ProjectName}).api import POSITION_HEADER
 
-
-   class CommandOutcome(NamedTuple):
-       """The ids and append position of the events a command recorded."""
-
-       event_ids: tuple[UUID, ...]
-       position: int | None
-
-
-   class CommandSlice(Slice):
-       """Base class for state-change slices, carrying their command outcome."""
-
-       outcome: ClassVar[CommandOutcome] = CommandOutcome(event_ids=(), position=None)
-
-
-   class CommandResponse(ApiModel):
-       """Response body reporting the outcome of a successful command."""
-
-       event_ids: list[UUID]
-       position: int | None
+   COMMAND_RESPONSES: dict[int | str, dict[str, Any]] = {
+       status.HTTP_201_CREATED: {
+           "headers": {
+               POSITION_HEADER: {
+                   "description": (
+                       "The sequence position of the last event the command recorded."
+                   ),
+                   "schema": {"type": "integer"},
+               },
+           },
+       },
+       status.HTTP_204_NO_CONTENT: {"description": "The command recorded nothing."},
+   }
    ```
 5. **Create `src/snake_case({ProjectName})/metadata.py`** — copy it from **`.build-kit/references/metadata.md`**, which holds the whole module verbatim. Do not derive it from the *Event metadata* section below; that section is the rationale, the reference file is the source. Create it now, unconditionally, for the same reason as `telemetry.py`: it costs nothing, and a project that ships without a `correlation_id` cannot retrofit one onto events already written.
 6. **Create `src/snake_case({ProjectName})/telemetry.py`** — copy it from **`.build-kit/references/telemetry.md`**, which holds the whole module verbatim. Do not derive it from the *Observability* section above; that section is the rationale, the reference file is the source. Create it now, unconditionally: the dependencies are already declared, it costs nothing at runtime with no exporter configured, and a project that ships without it never acquires it later.
-7. **Create `src/snake_case({ProjectName})/application.py`** — the one process-wide application. Import `DcbApplication` from `eventsourcing.pydantic`, **not** the generic `eventsourcing.dcb.application` — the Pydantic module wires the `Transcoder` this project needs. The `do()` override is written **here, once**, and is not a per-slice edit; see *Command outcomes* and *Observability*.
+7. **Create `src/snake_case({ProjectName})/application.py`** — the one process-wide application. Import `DcbApplication` from `eventsourcing.pydantic`, **not** the generic `GenericDcbApplication` from `eventsourcing.application` — the Pydantic module wires the `Transcoder` this project needs. The `do()` and `save()` overrides are written **here, once**, and are not per-slice edits; see *Command outcomes* and *Observability*.
    ```python
-   from eventsourcing.domain import TSlice
+   from typing import TYPE_CHECKING, Any, overload
+
    from eventsourcing.pydantic import DcbApplication
    from fastapi import Request
 
-   from snake_case({ProjectName}).command import CommandOutcome, CommandSlice
    from snake_case({ProjectName}).metadata import command_metadata
-   from snake_case({ProjectName}).telemetry import command_span
+   from snake_case({ProjectName}).telemetry import command_span, save_span
+
+   if TYPE_CHECKING:
+       from eventsourcing import TrackingInfo
+       from eventsourcing.domain import (
+           GenericCommandSlice,
+           GenericPerspective,
+           GenericQuerySlice,
+       )
+       from eventsourcing.pydantic import Decision
 
 
    class {ProjectName}App(DcbApplication):
        """The single, process-wide DCB application."""
 
-       def do(self, s: TSlice) -> TSlice:
-           """Advance, execute and save a slice, capturing a command's outcome."""
+       @overload
+       def do(self, s: GenericCommandSlice[Decision]) -> int: ...
+
+       @overload
+       def do[TQuery: GenericQuerySlice[Any]](self, s: TQuery) -> TQuery: ...
+
+       def do(
+           self,
+           s: GenericCommandSlice[Decision] | GenericQuerySlice[Any],
+       ) -> int | GenericQuerySlice[Any]:
+           """Run a slice inside its command metadata and span."""
            with command_metadata(), command_span(s):
-               if type(s).do_projection:
-                   s = self.repository.advance(s)
-               s.execute()
-               if isinstance(s, CommandSlice):
-                   event_ids = tuple(envelope.uuid for envelope in s.new_decisions)
-                   position = self.repository.save(s) if s.new_decisions else None
-                   s.outcome = CommandOutcome(event_ids=event_ids, position=position)
-               elif s.new_decisions:
-                   self.repository.save(s)
-               return s
+               return super().do(s)
+
+       def save(
+           self,
+           perspective: GenericPerspective[Decision] | None,
+           tracking: TrackingInfo | None = None,
+       ) -> int:
+           """Append a perspective's events and tracking position inside a span."""
+           with save_span(perspective, tracking):
+               return super().save(perspective, tracking)
 
 
    def get_application(request: Request) -> {ProjectName}App:
        """Return the process-wide application from FastAPI request state."""
        return request.state.dcb_app
    ```
-   The span wraps the **whole** body, `save()` included, because `trigger_event` fires inside `execute()` and the trace context must still be in scope when the events are constructed *and* when they are appended. `command_metadata()` is **outermost**, so `command_span` can read the `correlation_id` off the context for its span attribute.
+   The library's `do()` returns the position for a command slice, 0 when it recorded nothing, and the advanced slice for a query slice. The span wraps the **whole** of it, because `trigger_event` fires inside `execute()` and the trace context must still be in scope when the events are constructed *and* when they are appended. It appends through `self.save()`, so the save span nests inside. `command_metadata()` is **outermost**, so `command_span` can read the `correlation_id` off the context for its span attribute.
 8. **Create `src/snake_case({ProjectName})/view.py`** — the read side's counterpart to `command.py`: everything a view route needs to report the position it reflects. See *View positions* below for why each piece exists.
    ```python
    from typing import Annotated, Any
 
-   from eventsourcing.persistence import TrackingRecorder  # noqa: TC002
+   from eventsourcing.persistence.common import AbstractTrackingRecorder  # noqa: TC002
    from fastapi import Header, Response, status
 
+   from snake_case({ProjectName}).api import POSITION_HEADER
    from snake_case({ProjectName}).application import {ProjectName}App
 
-   CURRENT_POSITION_HEADER = "X-Current-Position"
-   POSITION_AT_LEAST_HEADER = "X-Position-AtLeast"
+   POSITION_AT_LEAST_HEADER = "X-Sequence-Position-AtLeast"
 
    PositionAtLeast = Annotated[
        int | None,
@@ -289,7 +304,7 @@ The order below matters: `command.py` imports `ApiModel` from `api.py` (as every
    ]
 
    _POSITION_HEADER_SPEC: dict[str, Any] = {
-       CURRENT_POSITION_HEADER: {
+       POSITION_HEADER: {
            "description": (
                "Position of the last event this view reflects. Absent "
                "when the view has processed nothing."
@@ -312,9 +327,9 @@ The order below matters: `command.py` imports `ApiModel` from `api.py` (as every
    }
 
 
-   def materialized_position(view: TrackingRecorder) -> int | None:
+   def materialized_position(view: AbstractTrackingRecorder) -> int | None:
        """Return the position of the last event a materialized view processed."""
-       return view.max_tracking_id({ProjectName}App.context_name)
+       return view.max_tracked_position({ProjectName}App.default_context_name)
 
 
    def is_behind(current: int | None, at_least: int | None) -> bool:
@@ -328,7 +343,7 @@ The order below matters: `command.py` imports `ApiModel` from `api.py` (as every
        """Return the headers every view response carries, position included."""
        headers = {"Cache-Control": "no-store"}
        if current is not None:
-           headers[CURRENT_POSITION_HEADER] = str(current)
+           headers[POSITION_HEADER] = str(current)
        return headers
 
 
@@ -339,7 +354,7 @@ The order below matters: `command.py` imports `ApiModel` from `api.py` (as every
            headers=view_headers(current),
        )
    ```
-   `{ProjectName}App.context_name` is a **class** attribute, so `materialized_position` reads it without an application instance — which is what lets a materialized view's route keep depending on its view alone, with no `get_application`. Never re-declare that string in a route.
+   `{ProjectName}App.default_context_name` is a **class** attribute, so `materialized_position` reads it without an application instance — which is what lets a materialized view's route keep depending on its view alone, with no `get_application`. Never re-declare that string in a route.
 9. **Create `src/snake_case({ProjectName})/main.py`** — a minimal bootstrap lifespan. Do **not** reach for `AsyncExitStack`/`ProjectionSupervisor` yet; that upgrade happens later, the first time a projection is added (see *Lifespan ownership* and *Supervising projections* below).
    ```python
    from collections.abc import AsyncIterator
@@ -393,12 +408,13 @@ The order below matters: `command.py` imports `ApiModel` from `api.py` (as every
    ```
 11. **Create `tests/unit/test_metadata.py`** and **`tests/integration/test_metadata.py`** — both in `.build-kit/references/metadata.md`. The unit tests pin the pure functions and the seeding rules; the middleware needs the integration suite, because `httpx` lives in the `integration` dependency group and because the claim worth testing — that the contextvar reaches the *route handler* — needs a live ASGI stack to be worth anything.
 12. **Create `tests/unit/test_telemetry.py`** — also in `.build-kit/references/telemetry.md`. These are real tests of real logic, not placeholders: they pin the no-op path, the idempotence of `instrument_recorder`, and that no wrapper swallows an exception. They must pass **without** `opentelemetry-sdk` installed, which is what proves the no-op path.
-13. **Create `tests/unit/test_view.py`** — real tests too, and the cheapest place to pin the position contract, since `is_behind` and `view_headers` are pure functions. Cover every branch: no `at_least` given, `current is None`, `current < at_least`, `current == at_least`, `current > at_least`, and that `view_headers(None)` omits `X-Current-Position` while still carrying `Cache-Control`. The two `None` cases mean opposite things — "no precondition" versus "nothing processed yet" — and a test that only exercises one of them will not catch them being collapsed.
+13. **Create `tests/unit/test_view.py`** — real tests too, and the cheapest place to pin the position contract, since `is_behind` and `view_headers` are pure functions. Cover every branch: no `at_least` given, `current is None`, `current < at_least`, `current == at_least`, `current > at_least`, and that `view_headers(None)` omits `X-Sequence-Position` while still carrying `Cache-Control`. The two `None` cases mean opposite things — "no precondition" versus "nothing processed yet" — and a test that only exercises one of them will not catch them being collapsed.
 
-    Also assert that **every documented response declares `X-Current-Position`** — the 200 and 425 in `VIEW_RESPONSES`, plus `NOT_FOUND_RESPONSE` — and that `VIEW_RESPONSES` holds *only* those two status codes, so 404 stays opt-in for the views that genuinely have an absence case. This is not busywork over a constant: a header the routes send but the spec omits is invisible to every generated client, and **no request-level test can catch it**, because the response the route actually returns is correct. The omission is only visible in `docs/openapi.json`, which nothing else asserts on.
-14. **Fill in the remaining `TODO` placeholders** in `README.md`, `mkdocs.yml`, and `docs/index.md` with the project's display name, in `compose.yaml` with its kebab-case name (`container_name`, `OTEL_SERVICE_NAME`, `POSTGRES_USER`, and the `pg_isready -U` user) and the `TODO_PERSISTENCE_MODULE` prefix with `{ProjectName}App`'s context name in upper case (the class name, `{PROJECTNAME}APP`, unless it sets `context_name`), and in the production `Dockerfile`'s `uvicorn --factory TODO.main:create_app` and in the `compose.yaml` `worker` service's `TODO.worker` with the package name. None of them block the checks, but resolve them as part of setup rather than leaving them for later.
+    Also assert that **every documented response declares `X-Sequence-Position`** — the 200 and 425 in `VIEW_RESPONSES`, plus `NOT_FOUND_RESPONSE` — and that `VIEW_RESPONSES` holds *only* those two status codes, so 404 stays opt-in for the views that genuinely have an absence case. This is not busywork over a constant: a header the routes send but the spec omits is invisible to every generated client, and **no request-level test can catch it**, because the response the route actually returns is correct. The omission is only visible in `docs/openapi.json`, which nothing else asserts on.
+14. **Create `tests/unit/test_command.py`** — assert that `COMMAND_RESPONSES` declares `X-Sequence-Position`, an integer, on the 201. As for views, a header the routes send but the spec omits is invisible to every generated client, and no request-level test can catch it.
+15. **Fill in the remaining `TODO` placeholders** in `README.md`, `mkdocs.yml`, and `docs/index.md` with the project's display name, in `compose.yaml` with its kebab-case name (`container_name`, `OTEL_SERVICE_NAME`, `POSTGRES_USER`, and the `pg_isready -U` user) and the `TODO_PERSISTENCE_MODULE` prefix with `{ProjectName}App`'s context name in upper case (the class name, `{PROJECTNAME}APP`, unless it sets `default_context_name`), and in the production `Dockerfile`'s `uvicorn --factory TODO.main:create_app` and in the `compose.yaml` `worker` service's `TODO.worker` with the package name. None of them block the checks, but resolve them as part of setup rather than leaving them for later.
 
-Do not create placeholder tests as part of this setup — see *Test layout* below. None of `tests/unit/test_metadata.py`, `tests/integration/test_metadata.py`, `tests/unit/test_telemetry.py`, or `tests/unit/test_view.py` is one.
+Do not create placeholder tests as part of this setup — see *Test layout* below. None of `tests/unit/test_metadata.py`, `tests/integration/test_metadata.py`, `tests/unit/test_telemetry.py`, `tests/unit/test_view.py`, or `tests/unit/test_command.py` is one.
 
 ## Building a Slice
 

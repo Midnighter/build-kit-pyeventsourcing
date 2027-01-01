@@ -54,23 +54,28 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from eventsourcing.domain import get_metadata_from_context, put_metadata_in_context
+from eventsourcing import get_metadata, set_metadata
+from eventsourcing.pydantic import CommandSlice
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.propagate import extract, inject
 from opentelemetry.trace import Link, Span, SpanKind
 
-from snake_case({ProjectName}).command import CommandSlice
 from snake_case({ProjectName}).metadata import CORRELATION_ID_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from eventsourcing.dcb.api import DcbReadResponse
-    from eventsourcing.dcb.application import BasicDcbApplication
-    from eventsourcing.domain import TaggedEvent, TSlice
+    from eventsourcing import Tagged, TrackingInfo
+    from eventsourcing.application import BasicDcbApplication
+    from eventsourcing.domain import (
+        GenericCommandSlice,
+        GenericPerspective,
+        GenericQuerySlice,
+    )
+    from eventsourcing.persistence.dcb import AbstractDcbReadResponse
     from eventsourcing.pydantic import Decision
     from fastapi import FastAPI
 
@@ -158,20 +163,22 @@ def _set_correlation_id(span: Span, metadata: dict[str, str]) -> None:
 
 
 @contextmanager
-def command_span(slice_: TSlice) -> Iterator[None]:
+def command_span(
+    slice_: GenericCommandSlice[Decision] | GenericQuerySlice[Any],
+) -> Iterator[None]:
     """
-    Trace one `do()` call and propagate its trace context into the events.
+    Trace one `do()` call, or an automation's `execute()`, and propagate it.
 
     `do()` serves both commands and on-demand view replays, so the span name is
     dispatched on the slice type: a blanket "command" span would mislabel every
     catalogue query.
 
-    Trace context travels in `TaggedEvent.metadata` via
-    `put_metadata_in_context`, never by mutating events one at a time — the
-    metadata defaults from a contextvar, so every event constructed inside the
-    block inherits the `traceparent` automatically. Under a no-op tracer the
-    span context is invalid and `inject` writes nothing, so the carrier is
-    checked before it is put into context rather than recording an empty entry.
+    Trace context travels in `Tagged.metadata` via `set_metadata`, never by
+    mutating events one at a time — the metadata defaults from a contextvar, so
+    every event constructed inside the block inherits the `traceparent`
+    automatically. Under a no-op tracer the span context is invalid and
+    `inject` writes nothing, so the carrier is checked before it is put into
+    context rather than recording an empty entry.
 
     The `correlation_id` already in context is copied onto the span as an
     attribute. Traces and the event log are then joinable in both directions
@@ -189,24 +196,68 @@ def command_span(slice_: TSlice) -> Iterator[None]:
     kind = "command" if isinstance(slice_, CommandSlice) else "replay"
     tracer = trace.get_tracer(TRACER_NAME)
     with tracer.start_as_current_span(f"{kind} {type(slice_).__name__}") as span:
-        _set_correlation_id(span, get_metadata_from_context())
+        _set_correlation_id(span, get_metadata())
         carrier: dict[str, str] = {}
         inject(carrier)
         if not carrier:
             yield
         else:
-            with put_metadata_in_context(carrier):
+            with set_metadata(carrier):
                 yield
 
 
 @contextmanager
-def consumer_span(envelope: TaggedEvent[Decision], name: str) -> Iterator[None]:
+def save_span(
+    perspective: GenericPerspective[Decision] | None,
+    tracking: TrackingInfo | None,
+) -> Iterator[None]:
     """
-    Trace one `process_event` call, linked to the command that wrote the event.
+    Trace one `save()` call, whether a route's or a processor's.
+
+    A save of a slice is named after it. A processor that has only its tracking
+    position to save, as for an event an automation ignores, gets a checkpoint
+    span. The position's context name goes on the span as
+    `eventsourcing.processor`, which tells a processor's save of a slice apart
+    from a route's save of the same slice.
+
+    Through `do()`, the span is a child of the command span. A processor saves
+    after `policy()` has returned, so its span roots a trace of its own, joined
+    to the consumer span by `correlation_id`.
+
+    Nothing is suppressed, as in `consumer_span`.
+
+    Args:
+        perspective: The slice whose events are appended, or None.
+        tracking: The processor's position, or None for a command through `do()`.
+
+    Yields:
+        None, for the duration of the span.
+
+    """
+    processor = None if tracking is None else tracking.context_name
+    name = (
+        f"checkpoint {processor}"
+        if perspective is None
+        else f"save {type(perspective).__name__}"
+    )
+    tracer = trace.get_tracer(TRACER_NAME)
+    with tracer.start_as_current_span(name) as span:
+        if processor is not None:
+            span.set_attribute("eventsourcing.processor", processor)
+        _set_correlation_id(span, get_metadata())
+        yield
+
+
+@contextmanager
+def consumer_span(envelope: Tagged[Decision], name: str) -> Iterator[None]:
+    """
+    Trace the handling of one event, linked to the command that wrote it.
+
+    It wraps a view policy's `process_event` and an automation's `policy()`.
 
     The span is a **link**, never a child, for two independent reasons: the
     producing span ended long before this runs — often minutes — and
-    `BaseProjectionRunner` processes events on a bare `threading.Thread`, which
+    `EventProcessor` processes events on a bare `threading.Thread`, which
     inherits no contextvars, so there is no ambient context to be a child *of*.
     `SpanKind.CONSUMER` plus a `Link` is what the OTel messaging conventions
     prescribe for temporally decoupled producers and consumers.
@@ -214,18 +265,18 @@ def consumer_span(envelope: TaggedEvent[Decision], name: str) -> Iterator[None]:
     `context=Context()` makes that explicit by starting the span at the root,
     rather than relying on the thread happening to carry no ambient span.
 
-    Events written while telemetry was off — and events replayed by `drain()`
-    whose trace has already aged out of the retention window — carry no usable
-    `traceparent`. The span is then unlinked rather than absent; that is
-    expected, not a bug to code around.
+    Events written while telemetry was off carry no usable `traceparent`. The
+    span is then unlinked rather than absent; that is expected, not a bug to
+    code around. An event replayed after a restart may link to a trace that has
+    already aged out of the retention window.
 
     Nothing is suppressed: `start_as_current_span` records an exception on the
     span and lets it propagate, so the supervisor still sees the thread die and
-    the view stops rather than silently advancing past a poison event.
+    the processor stops rather than silently advancing past a poison event.
 
     Args:
         envelope: The event being processed; its metadata carries the traceparent.
-        name: The projection this span is for, used as the span name.
+        name: The view or automation this span is for, used as the span name.
 
     Yields:
         None, for the duration of the span.
@@ -240,8 +291,8 @@ def consumer_span(envelope: TaggedEvent[Decision], name: str) -> Iterator[None]:
         kind=SpanKind.CONSUMER,
         links=links,
     ) as span:
-        # Read off the envelope, not the context: this thread inherits no
-        # contextvars, so the event itself is the only source here.
+        # Read off the envelope, which carries it whether or not a processor
+        # has put it into context.
         _set_correlation_id(span, envelope.metadata)
         yield
 
@@ -278,7 +329,7 @@ def instrument_recorder(app: BasicDcbApplication) -> None:
             span.set_attribute("eventsourcing.event_count", len(events))
             return wrapped_append(*args, **kwargs)
 
-    def read(*args, **kwargs) -> DcbReadResponse:
+    def read(*args, **kwargs) -> AbstractDcbReadResponse:
         with tracer.start_as_current_span("DcbRecorder.read", kind=SpanKind.CLIENT):
             return wrapped_read(*args, **kwargs)
 
@@ -290,29 +341,42 @@ def instrument_recorder(app: BasicDcbApplication) -> None:
 
 ---
 
-## 2. Wiring — five lines, written once
+## 2. Wiring — written once
 
-`telemetry.py` does nothing until it is called. The whole footprint is one import and one
-`with` in `application.py`, plus one import and three calls in `main.py`. Neither file is
+`telemetry.py` does nothing until it is called. The whole footprint is one import and two
+`with`s in `application.py`, plus one import and three calls in `main.py`. Neither file is
 ever edited again for telemetry, and neither is a per-slice edit.
 
 ### `src/snake_case({ProjectName})/application.py`
 
 ```python
 from snake_case({ProjectName}).metadata import command_metadata
-from snake_case({ProjectName}).telemetry import command_span
+from snake_case({ProjectName}).telemetry import command_span, save_span
 
 
 class {ProjectName}App(DcbApplication):
-    def do(self, s: TSlice) -> TSlice:
+    ...                                       # the `@overload`s of `do()`
+
+    def do(
+        self,
+        s: GenericCommandSlice[Decision] | GenericQuerySlice[Any],
+    ) -> int | GenericQuerySlice[Any]:
         with command_metadata(), command_span(s):
-            ...            # the existing body, unchanged
-            return s
+            return super().do(s)
+
+    def save(
+        self,
+        perspective: GenericPerspective[Decision] | None,
+        tracking: TrackingInfo | None = None,
+    ) -> int:
+        with save_span(perspective, tracking):
+            return super().save(perspective, tracking)
 ```
 
-The span wraps the **whole** body, `save()` included, because `trigger_event` fires inside
-`execute()` and the trace context has to still be in scope when the events are constructed
-*and* when they are appended.
+`command_span` wraps the **whole** of the library's `do()`, because `trigger_event` fires
+inside `execute()` and the trace context has to still be in scope when the events are
+constructed *and* when they are appended. The library's `do()` appends through
+`self.save()`, so a route's save span nests inside the command span.
 
 `command_metadata()` sits **outside** `command_span(s)`, so `_set_correlation_id` finds a
 `correlation_id` in context to annotate the span with. See
@@ -346,21 +410,29 @@ def create_app() -> FastAPI:
 Under an `AsyncExitStack` lifespan (once a projection exists), `instrument_recorder(dcb_app)`
 goes immediately after `stack.enter_context({ProjectName}App())`, on the same principle.
 
-### Inside a `Projection`
+### Inside a policy
 
 ```python
+from eventsourcing import Tagged, TrackingInfo
+
 from snake_case({ProjectName}).telemetry import consumer_span
 
 
-    def process_event(self, envelope: TaggedEvent[Decision], tracking: Tracking) -> None:
+    def process_event(
+        self,
+        envelope: Tagged[Decision],
+        tracking: TrackingInfo,
+    ) -> None:
         with consumer_span(envelope, "snake_case({SliceName})"):
             match envelope.decision:
                 ...
 ```
 
-One span around the **whole** `match`. For an automation that is all that is needed to get
-the full causal chain — `_fire` runs inside it, the command it issues opens its own span
-beneath, and the events that command emits inherit the `traceparent` from the contextvar.
+That is a view policy: one span around the **whole** `match`, on the `EventProcessor`'s
+thread. An automation puts the same span around the body of its `policy()`, and a
+`command_span(slice_)` of its own around `execute()`, because it never calls `do()`. The
+events the command triggers then inherit the `traceparent` from the contextvar. The
+processor saves them after `policy()` has returned, in the save span's own trace.
 
 ---
 
@@ -385,6 +457,9 @@ is deliberately absent from every test environment. That is the point: they
 exercise the no-op path an unconfigured deployment actually takes, where
 `get_tracer` returns a proxy to `NoOpTracer`.
 
+Span names, nesting and attributes are checked with a small recording tracer
+that needs only the API.
+
 What is therefore *not* covered here is the recording path — that a valid span
 context really does reach event metadata as a `traceparent`. Asserting it needs
 a real SDK provider installed globally, which would both defeat the no-op
@@ -392,19 +467,32 @@ coverage below and leak into every other test in the process. It is left to
 manual verification against a collector.
 """
 
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
+
 import pytest
-from eventsourcing.domain import get_metadata_from_context
-from eventsourcing.pydantic import Selector
+from eventsourcing import (
+    IntegrityError,
+    Selector,
+    TrackingInfo,
+    get_metadata,
+    set_metadata,
+)
+from eventsourcing.pydantic import CommandSlice
+from opentelemetry import trace
 
 from snake_case({ProjectName}) import telemetry
 from snake_case({ProjectName}).application import {ProjectName}App
-from snake_case({ProjectName}).command import CommandSlice
 from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).metadata import CORRELATION_ID_KEY
 from snake_case({ProjectName}).telemetry import (
     command_span,
     configure_telemetry,
     instrument_recorder,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class _SilentSlice(CommandSlice):
@@ -432,6 +520,48 @@ class _RecordingSlice(CommandSlice):
             ["entity:traced"],
             # ... the event's own fields
         )
+
+
+class _Span(trace.NonRecordingSpan):
+    """A span that keeps its name, parent and attributes."""
+
+    def __init__(self, name: str, parent: trace.Span) -> None:
+        super().__init__(trace.INVALID_SPAN_CONTEXT)
+        self.name = name
+        self.parent = parent
+        self.attributes: dict[str, object] = {}
+
+    def set_attribute(self, key: str, value: object) -> None:
+        """Keep the attribute."""
+        self.attributes[key] = value
+
+
+class _Tracer:
+    """Record every span started, without the SDK."""
+
+    def __init__(self) -> None:
+        self.spans: list[_Span] = []
+
+    @contextmanager
+    def start_as_current_span(self, name: str, **_) -> Iterator[_Span]:
+        """Start a child of whatever span is current."""
+        span = _Span(name, trace.get_current_span())
+        self.spans.append(span)
+        with trace.use_span(span):
+            yield span
+
+    def span(self, name: str) -> _Span:
+        """Return the only span of that name."""
+        (span,) = [span for span in self.spans if span.name == name]
+        return span
+
+
+@pytest.fixture
+def tracer(monkeypatch: pytest.MonkeyPatch) -> _Tracer:
+    """Replace the tracer that `telemetry` asks for with a recording one."""
+    recording = _Tracer()
+    monkeypatch.setattr(trace, "get_tracer", lambda *_: recording)
+    return recording
 
 
 def test_configure_telemetry_installs_nothing_without_an_endpoint(
@@ -477,7 +607,7 @@ def test_command_span_writes_no_traceparent_under_a_noop_tracer() -> None:
     not become a `{"traceparent": None}` entry on every event.
     """
     with command_span(_SilentSlice()):
-        assert get_metadata_from_context() == {}
+        assert get_metadata() == {}
 
 
 def test_command_span_does_not_swallow_exceptions() -> None:
@@ -520,37 +650,85 @@ def test_instrumented_recorder_still_appends_and_reads() -> None:
     with {ProjectName}App() as app:
         instrument_recorder(app)
 
-        slice_ = app.do(_RecordingSlice())
+        position = app.do(_RecordingSlice())
 
-        assert slice_.outcome.position is not None
-        assert app.recorder.head() == slice_.outcome.position
+        assert app.recorder.head() == position
 
 
 def test_instrumented_recorder_does_not_swallow_append_failures() -> None:
     """
     Let a rejected append surface rather than ending the span quietly.
 
-    Recording the same entity twice violates the append condition, which the
-    library raises through. The span must not turn that into a silent success.
+    Saving a slice that never read the event already recorded for its entity
+    violates the append condition, which the library raises through. Neither the
+    save span nor the append span may turn that into a silent success.
     """
     with {ProjectName}App() as app:
         instrument_recorder(app)
         app.do(_RecordingSlice())
+        stale = _RecordingSlice()
+        stale.execute()
 
-        with pytest.raises(Exception, match=r".*"):
-            app.do(_RecordingSlice())
+        with pytest.raises(IntegrityError):
+            app.save(stale)
+
+
+def test_a_routes_save_is_a_child_of_its_command_span(tracer: _Tracer) -> None:
+    """A save through `do()` belongs to the command, and to no processor."""
+    with {ProjectName}App() as app:
+        instrument_recorder(app)
+
+        app.do(_RecordingSlice())
+
+    save = tracer.span("save _RecordingSlice")
+    assert save.parent is tracer.span("command _RecordingSlice")
+    assert "eventsourcing.processor" not in save.attributes
+    assert tracer.span("DcbRecorder.append").parent is save
+
+
+def test_a_processors_save_roots_its_own_trace(tracer: _Tracer) -> None:
+    """A save with tracking names the processor and joins the flow."""
+    slice_ = _RecordingSlice()
+    slice_.execute()
+
+    with {ProjectName}App() as app:
+        instrument_recorder(app)
+
+        with set_metadata({CORRELATION_ID_KEY: "corr-1"}):
+            app.save(slice_, TrackingInfo("SomeAutomation", 1))
+
+    save = tracer.span("save _RecordingSlice")
+    assert save.parent is trace.INVALID_SPAN
+    assert save.attributes == {
+        "eventsourcing.processor": "SomeAutomation",
+        CORRELATION_ID_KEY: "corr-1",
+    }
+    assert tracer.span("DcbRecorder.append").parent is save
+
+
+def test_saving_only_a_tracking_position_is_a_checkpoint(tracer: _Tracer) -> None:
+    """An ignored event still shows in the traces."""
+    with {ProjectName}App() as app:
+        instrument_recorder(app)
+
+        app.save(None, TrackingInfo("SomeAutomation", 1))
+
+    checkpoint = tracer.span("checkpoint SomeAutomation")
+    assert checkpoint.parent is trace.INVALID_SPAN
+    assert checkpoint.attributes["eventsourcing.processor"] == "SomeAutomation"
+    assert tracer.span("DcbRecorder.append").parent is checkpoint
 ```
 
 ### Testing `consumer_span`
 
-Add these to the same module once the project has a `Projection` to instrument. Both stay on
-the no-op path, so they need no SDK:
+Add these to the same module once the project has a view or automation to instrument.
+Both stay on the no-op path, so they need no SDK:
 
 - **An envelope with no `traceparent` yields an unlinked span, not an error** — build a
-  `TaggedEvent` with `metadata={}` and assert the block runs.
+  `Tagged` with `metadata={}` and assert the block runs.
 - **`consumer_span` re-raises** — same shape as
   `test_command_span_does_not_swallow_exceptions`. This is the one that matters: a span
-  that suppressed would let the projection advance past a poison event while `/livez`
+  that suppressed would let the processor advance past a poison event while `/livez`
   and `/readyz` both still reported 200.
 
 ---
