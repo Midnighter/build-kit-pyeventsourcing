@@ -1,7 +1,8 @@
 # ADR006 - Run automations as a projection with a ledger
 
 - Date: 2026-08-03
-- Status: ACCEPTED
+- Status: SUPERSEDED
+- Superseded by [ADR030 - Build automations as downstream DCB policies that stop on errors](adr030-build-automations-as-downstream-dcb-policies-that-stop-on-errors.md), 2026-12-31: Replaces the ledger with a DownstreamDcbPolicy that appends the command's events and the trigger's tracking in one append and stops on errors instead of parking them.
 - Author: Moritz E. Beber
 
 ## Decision

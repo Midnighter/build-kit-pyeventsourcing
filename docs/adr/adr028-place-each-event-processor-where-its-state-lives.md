@@ -2,6 +2,7 @@
 
 - Date: 2026-12-28
 - Status: ACCEPTED
+- Amended by [ADR032 - Restart each event processor by rebuilding it in a supervised loop](adr032-restart-each-event-processor-by-rebuilding-it-in-a-supervised-loop.md), 2026-12-31: Restarts every processor by rebuilding it inside `with` in a supervised loop, and lets the worker retry in place before it exits.
 - Supersedes [ADR008 - Run projections as supervised threads in the API process](adr008-run-projections-as-supervised-threads-in-the-api-process.md)
 - Amends [ADR007 - Share one process-wide DcbApplication](adr007-share-one-process-wide-dcbapplication.md)
 - Author: Moritz E. Beber

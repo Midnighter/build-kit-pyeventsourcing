@@ -2,6 +2,7 @@
 
 - Date: 2026-08-11
 - Status: ACCEPTED
+- Amended by [ADR031 - Trace automations around their policy and the save](adr031-trace-automations-around-their-policy-and-the-save.md), 2026-12-31: Automations span policy() and their command instead of process_event, and the application's save() opens a span on every save.
 - Author: Moritz E. Beber
 
 ## Decision

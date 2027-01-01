@@ -2,6 +2,7 @@
 
 - Date: 2026-08-15
 - Status: ACCEPTED
+- Amended by [ADR030 - Build automations as downstream DCB policies that stop on errors](adr030-build-automations-as-downstream-dcb-policies-that-stop-on-errors.md), 2026-12-31: The event processor now sets correlation_id and causation_id from the trigger, so automations no longer store them on a ledger entry.
 - Author: Moritz E. Beber
 
 ## Decision
