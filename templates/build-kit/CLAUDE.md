@@ -90,7 +90,7 @@ Every command can be retried without recording twice: the client names the reque
 - **`execute()` checks for a replay before any domain rule.** The rule that let the original through often refuses it now, as a full cart or an already cancelled licence does. Compare what the request carries with the earlier event's fields: if they differ, raise `IdempotencyKeyReused`, which answers 422 `idempotency_key_reused`; if they match, call `self.replay()` and return. Compare the entity's id too when the event records it.
 - **A replay answers like the original.** `do()` returns 0 for it and `save()` overwrites `last_known_position` with that 0, so `replay()` keeps the position first. `command_response()` then answers as it did the first time, 201 or a webhook's 202, with that position, which is the store's head at the retry and so at or after the original. A creating command mints a new id on every request, so it compares every field but that one, and takes the id from the earlier event.
 - **Once a principal is known, the tag is scoped to it.** With `principal_id` in the metadata context, as the auth dependency puts it there, the tag is `idempotency:{principal_id}:{key}`, so one caller's key never replays another's command. Without it, the tag is `idempotency:{key}`.
-- **A concurrent duplicate fails the append condition.** Both requests read before either records, and the second `save()` raises `IntegrityError`. Running a fresh slice then replays the first. The route template of `build-state-change` holds that retry.
+- **A concurrent duplicate fails the append condition.** Both requests read before either records, and the second `save()` raises `IntegrityError`. Running a fresh slice then replays the first, which `run_command()` does for every route; see *Command outcomes*.
 - **A webhook derives its key.** The sender knows nothing of `Idempotency-Key`, so the route takes `key: Annotated[UUID, Depends(webhook_key("webhook-id"))]`, naming the header that holds the sender's delivery id. The key is derived from that id and the route's path, the id itself is never stored, and nothing is echoed. Renaming a webhook's path therefore forgets its earlier deliveries. The route declares `status_code=status.HTTP_202_ACCEPTED` and `responses=WEBHOOK_RESPONSES`, and returns `command_response(..., status_code=status.HTTP_202_ACCEPTED)`, for a redelivery too; see *Command outcomes*.
 - **Automations need no key.** Their tracking position already deduplicates them, so the command slice of an automation stays a plain `CommandSlice`.
 - **Given events in a test carry the tag twice**, among the tags and as `metadata={IDEMPOTENCY_TAG_KEY: "idempotency:<key>"}`. Without the metadata the slice takes the event for another command's.
@@ -124,8 +124,10 @@ class AddItemSlice(IdempotentSlice):
         ]
 
     @event(CartOpened)
-    def _(self) -> None:
-        self.opened = True
+    def _(self, cart_id: UUID) -> None:
+        # The key's selector also brings in events of other carts.
+        if cart_id == self.cart_id:
+            self.opened = True
 
     @event(ItemAdded)
     def _(self, cart_id: UUID, sku: str) -> None:
@@ -161,7 +163,9 @@ class AddItemSlice(IdempotentSlice):
         status.HTTP_404_NOT_FOUND: {"description": "No such cart."},
         status.HTTP_409_CONFLICT: {
             **COMMAND_RESPONSES[status.HTTP_409_CONFLICT],
-            "description": CartFull.problem_type,
+            "description": (
+                f"{CartFull.problem_type} or {CommandConflictError.problem_type}"
+            ),
         },
     },
     operation_id="add_item",
@@ -173,9 +177,11 @@ async def add_item(
     app: Annotated[{ProjectName}App, Depends(get_application)],
 ) -> Response:
     """Add an item to a cart."""
-    slice_ = AddItemSlice(cart_id, body.sku, key)
     try:
-        recorded = app.do(slice_)
+        recorded, slice_ = run_command(
+            app,
+            lambda: AddItemSlice(cart_id, body.sku, key),
+        )
     except NotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND) from exc
     return command_response(recorded, slice_)
@@ -184,9 +190,12 @@ async def add_item(
 A creating command differs in three places: its handler keeps the original id (`self.cart_id = cart_id`) along with the compared fields, its route declares `response_model=` in place of `response_class=`, and it passes the body, read from the slice after `do()`:
 
 ```python
-    slice_ = OpenCartSlice(uuid4(), body.owner, key)
+    recorded, slice_ = run_command(
+        app,
+        lambda: OpenCartSlice(uuid4(), body.owner, key),
+    )
     return command_response(
-        app.do(slice_),
+        recorded,
         slice_,
         OpenCartResponse(cart_id=slice_.cart_id),
     )
@@ -396,22 +405,39 @@ Each is written **once** per project and is never a per-slice artefact. The last
        app.add_exception_handler(ProblemError, _answer_problem)
    ```
 5. **Create `src/snake_case({ProjectName})/shared/idempotency.py`** — copy it from **`.build-kit/references/idempotency.md`**, which holds the whole module verbatim.
-6. **Create `src/snake_case({ProjectName})/shared/command.py`** — what every command route declares in the OpenAPI spec, and how it answers. State-change slices subclass `IdempotentSlice` from `idempotency.py`, so there is no base class here. See *Command outcomes* and *Idempotency* below.
+6. **Create `src/snake_case({ProjectName})/shared/command.py`** — what every command route declares in the OpenAPI spec, how it runs its slice and how it answers. State-change slices subclass `IdempotentSlice` from `idempotency.py`, so there is no base class here. See *Command outcomes* and *Idempotency* below.
    ```python
    # Copyright {YYYY} {ProjectAuthor}
-   """Declare what every command route answers, and answer it."""
+   """Declare what every command route answers, run its slice and answer it."""
 
    from typing import TYPE_CHECKING, Any
 
+   from eventsourcing import IntegrityError
    from fastapi import Response, status
    from fastapi.responses import JSONResponse
 
    from snake_case({ProjectName}).shared.api import POSITION_HEADER
-   from snake_case({ProjectName}).shared.problem import PROBLEM_CONTENT
+   from snake_case({ProjectName}).shared.problem import PROBLEM_CONTENT, ProblemError
 
    if TYPE_CHECKING:
+       from collections.abc import Callable
+
+       from eventsourcing.pydantic import DcbApplication
+
        from snake_case({ProjectName}).shared.api import ApiModel
        from snake_case({ProjectName}).shared.idempotency import IdempotentSlice
+
+   MAX_COMMAND_ATTEMPTS = 3
+
+
+   class CommandConflictError(ProblemError):
+       """Other appends got in first on every attempt to run a command."""
+
+       status_code = status.HTTP_409_CONFLICT
+       problem_type = "command_conflict"
+       title = "Command conflicted"
+       detail = "Other commands changed the same data. Send the request again."
+
 
    COMMAND_RESPONSES: dict[int | str, dict[str, Any]] = {
        status.HTTP_201_CREATED: {
@@ -433,7 +459,10 @@ Each is written **once** per project and is never a per-slice artefact. The last
            "content": PROBLEM_CONTENT,
        },
        status.HTTP_409_CONFLICT: {
-           "description": "A business rule refused the command.",
+           "description": (
+               "A business rule refused the command, or other commands kept "
+               "conflicting with it (`command_conflict`)."
+           ),
            "content": PROBLEM_CONTENT,
        },
        status.HTTP_422_UNPROCESSABLE_CONTENT: {
@@ -458,6 +487,39 @@ Each is written **once** per project and is never a per-slice artefact. The last
            if code != status.HTTP_201_CREATED
        },
    }
+
+
+   def run_command[TSlice: IdempotentSlice](
+       app: DcbApplication,
+       new_slice: Callable[[], TSlice],
+   ) -> tuple[int, TSlice]:
+       """
+       Run a command, and run it again when another append got in first.
+
+       A slice instance runs once, so every attempt builds a fresh one. The next
+       attempt of a concurrent duplicate finds the first request's event under its
+       key, and replays it.
+
+       Args:
+           app: The application that records.
+           new_slice: Builds the command's slice.
+
+       Returns:
+           What `do()` returned, and the slice that it ran.
+
+       Raises:
+           CommandConflictError: Every attempt conflicted.
+
+       """
+       attempt = 1
+       while True:
+           slice_ = new_slice()
+           try:
+               return app.do(slice_), slice_
+           except IntegrityError as exc:
+               if attempt == MAX_COMMAND_ATTEMPTS:
+                   raise CommandConflictError from exc
+           attempt += 1
 
 
    def command_response(
@@ -633,8 +695,11 @@ Each is written **once** per project and is never a per-slice artefact. The last
    )
    from snake_case({ProjectName}).shared.command import (
        COMMAND_RESPONSES as COMMAND_RESPONSES,
+       MAX_COMMAND_ATTEMPTS as MAX_COMMAND_ATTEMPTS,
        WEBHOOK_RESPONSES as WEBHOOK_RESPONSES,
+       CommandConflictError as CommandConflictError,
        command_response as command_response,
+       run_command as run_command,
    )
    from snake_case({ProjectName}).shared.idempotency import (
        IDEMPOTENCY_KEY_HEADER as IDEMPOTENCY_KEY_HEADER,
@@ -819,32 +884,38 @@ Each is written **once** per project and is never a per-slice artefact. The last
 18. **Create `tests/unit/test_view.py`** — real tests too, and the cheapest place to pin the position contract, since `is_behind` and `view_headers` are pure functions. Cover every branch: no `at_least` given, `current is None`, `current < at_least`, `current == at_least`, `current > at_least`, and that `view_headers(None)` omits `X-Sequence-Position` while still carrying `Cache-Control`. The two `None` cases mean opposite things — "no precondition" versus "nothing processed yet" — and a test that only exercises one of them will not catch them being collapsed.
 
     Also assert that **every documented response declares `X-Sequence-Position`** — the 200 and 425 in `VIEW_RESPONSES`, plus `NOT_FOUND_RESPONSE` — and that `VIEW_RESPONSES` holds *only* those two status codes, so 404 stays opt-in for the views that genuinely have an absence case. This is not busywork over a constant: a header the routes send but the spec omits is invisible to every generated client, and **no request-level test can catch it**, because the response the route actually returns is correct. The omission is only visible in `docs/openapi.json`, which nothing else asserts on.
-19. **Create `tests/unit/test_command.py`** — what a command route declares and how it answers. As for views, a header or status the routes send but the spec omits is invisible to every generated client, and no request-level test can catch it, so these read the spec of a route built for the purpose.
+19. **Create `tests/unit/test_command.py`** — what a command route declares, how it runs its slice and how it answers. As for views, a header or status the routes send but the spec omits is invisible to every generated client, and no request-level test can catch it, so these read the spec of a route built for the purpose.
    ```python
    # Copyright {YYYY} {ProjectAuthor}
-   """Unit tests for what a command route declares and how it answers."""
+   """Unit tests for what a command route declares, runs and answers."""
 
    from typing import TYPE_CHECKING, Annotated, Any
    from uuid import UUID, uuid4
 
    import pytest
+   from eventsourcing import Selector, Tagged, event
+   from eventsourcing.pydantic import Decision
    from fastapi import Depends, FastAPI, Response, status
 
    from snake_case({ProjectName}).shared import (
        COMMAND_RESPONSES,
        IDEMPOTENCY_KEY_HEADER,
+       MAX_COMMAND_ATTEMPTS,
        POSITION_HEADER,
        WEBHOOK_RESPONSES,
        ApiModel,
+       CommandConflictError,
        IdempotencyKey,
        IdempotentSlice,
+       {ProjectName}App,
        command_response,
        install_idempotency,
+       run_command,
        webhook_key,
    )
 
    if TYPE_CHECKING:
-       from eventsourcing import Selector
+       from collections.abc import Callable, Iterator
 
 
    class _Slice(IdempotentSlice):
@@ -998,6 +1069,101 @@ Each is written **once** per project and is never a per-slice artefact. The last
        )
 
        assert response.status_code == code
+
+
+   class _Poked(Decision):
+       """A thing was poked, only these tests record it."""
+
+
+   class _Poke(IdempotentSlice):
+       """Poke a thing, with something happening between its read and its append."""
+
+       def __init__(
+           self,
+           idempotency_key: UUID,
+           meanwhile: Callable[[], object] = lambda: None,
+       ) -> None:
+           super().__init__(idempotency_key)
+           self.meanwhile = meanwhile
+           self.poked_under_key = False
+
+       def consistency_boundary(self) -> list[Selector]:
+           """Select the thing and whatever this key recorded."""
+           return [
+               Selector(types=[_Poked], tags=["thing:1"]),
+               *self.key_selectors(),
+           ]
+
+       @event(_Poked)
+       def _(self) -> None:
+           if self.recorded_under_key():
+               self.poked_under_key = True
+
+       def execute(self) -> None:
+           """Replay a retry, and otherwise poke."""
+           self.meanwhile()
+           if self.poked_under_key:
+               self.replay()
+               return
+           self.trigger_event(_Poked, ["thing:1", *self.key_tags()])
+
+
+   @pytest.fixture
+   def app() -> Iterator[{ProjectName}App]:
+       """Provide an application over an empty in-memory store."""
+       with {ProjectName}App() as app:
+           yield app
+
+
+   def _poke_by_someone_else(app: {ProjectName}App) -> None:
+       app.events.append([Tagged(decision=_Poked(), tags=["thing:1"])])
+
+
+   def test_run_command_retries_a_conflict_with_a_fresh_slice(
+       app: {ProjectName}App,
+   ) -> None:
+       """The second attempt reads what got in first, and records."""
+       key = uuid4()
+       interference = [lambda: _poke_by_someone_else(app)]
+
+       recorded, slice_ = run_command(
+           app,
+           lambda: _Poke(key, interference.pop() if interference else lambda: None),
+       )
+
+       assert recorded == app.recorder.head()
+       assert slice_.replay_position is None
+       assert len(list(app.events.read())) == 2
+
+
+   def test_run_command_gives_up_after_the_last_attempt(app: {ProjectName}App) -> None:
+       """Every attempt conflicts, and none records."""
+       attempts: list[_Poke] = []
+
+       def new_slice() -> _Poke:
+           attempts.append(_Poke(uuid4(), lambda: _poke_by_someone_else(app)))
+           return attempts[-1]
+
+       with pytest.raises(CommandConflictError):
+           run_command(app, new_slice)
+
+       assert len(attempts) == MAX_COMMAND_ATTEMPTS
+       assert len(list(app.events.read())) == MAX_COMMAND_ATTEMPTS  # Theirs only.
+
+
+   def test_run_command_replays_a_concurrent_duplicate(app: {ProjectName}App) -> None:
+       """The first request records while the second is between read and append."""
+       key = uuid4()
+       duplicate = [lambda: app.do(_Poke(key))]
+
+       recorded, slice_ = run_command(
+           app,
+           lambda: _Poke(key, duplicate.pop() if duplicate else lambda: None),
+       )
+
+       assert recorded == 0
+       assert slice_.replay_position == app.recorder.head()
+       assert len(list(app.events.read())) == 1
    ```
 20. **Create `tests/integration/test_problem.py`** — a domain error reaches the client as 409 problem+json, through the handler that `create_app()` installs.
    ```python
@@ -1245,7 +1411,7 @@ That is what makes an address checkable: a route whose entity segment disagrees 
 - **The slice name still has to be traceable, so it lives in `operation_id`** — an explicit `operation_id="snake_case({SliceName})"` on the route. That, not the tag, is what links an endpoint back to the slice that built it in the generated spec.
 - **The full path goes on the decorator; the router carries no `prefix`.** One greppable path string per slice, no path parameters hidden in a prefix, and no trailing-slash wart.
 - **The entity id is a path parameter, not a body field**, whenever the command is nested under an *existing* entity. Drop it from the request model and pass it alongside: `{SliceName}Slice(licence_id=licence_id, **body.model_dump())`. Type an id this backend minted as `UUID`, so a malformed one answers 422 before the slice runs.
-- **A command verifies every existing id it takes from a client**, before any domain rule. The usual check is that the command's own read returns at least one event for that id: an `@event` handler notes it, and `execute()` raises `NotFoundError` from `eventsourcing` otherwise, which the route answers with 404 and declares in `responses=`. This is guidance, not a rigid rule, so pick what fits what an unknown id would break:
+- **A command verifies every existing id it takes from a client**, before any domain rule. The usual check is that the command's own read returns at least one event for that id: an `@event` handler notes it, comparing the event's id because the idempotency key's selector also brings in other entities' events, and `execute()` raises `NotFoundError` from `eventsourcing` otherwise, which the route answers with 404 and declares in `responses=`. This is guidance, not a rigid rule, so pick what fits what an unknown id would break:
   - When the rule's own events can be absent for a known id, add the creating command's event to the boundary.
   - A command that names several ids checks each one.
   - An id that comes from outside this backend, such as a webhook sender's, or one that is harmless when unknown, needs no check.
@@ -1272,7 +1438,8 @@ Addresses now take per-slice judgement, so nothing guarantees a rebuild lands on
 
 A command route answers with the position its events were appended at, and that position is the whole outcome. The library's `do()` returns it for a command slice: the position of the last event recorded, or 0 when the command recorded nothing. Nothing else is captured, and no event ids are returned (ADR026).
 
-- **`src/snake_case({ProjectName})/shared/command.py` is shared runtime, written once at *First-time project setup*** — never per-slice, and created before the slice if a project turns out to be missing it. Same rule as `telemetry.py`. It holds `COMMAND_RESPONSES`, `WEBHOOK_RESPONSES` and `command_response()`. Slices subclass the library's `CommandSlice`, through `IdempotentSlice` when a route runs them; on-demand view slices subclass `QuerySlice`.
+- **`src/snake_case({ProjectName})/shared/command.py` is shared runtime, written once at *First-time project setup*** — never per-slice, and created before the slice if a project turns out to be missing it. Same rule as `telemetry.py`. It holds `COMMAND_RESPONSES`, `WEBHOOK_RESPONSES`, `command_response()`, `run_command()` and its `CommandConflictError`. Slices subclass the library's `CommandSlice`, through `IdempotentSlice` when a route runs them; on-demand view slices subclass `QuerySlice`.
+- **A route runs its slice with `run_command()`, never `app.do()`.** An append that lands between the slice's read and its own raises `IntegrityError`, and an instance runs once. `run_command()` takes a callable that builds the slice, runs a fresh one for each of `MAX_COMMAND_ATTEMPTS`, and returns what `do()` returned with the slice that ran, which `command_response()` needs. When every attempt conflicts, it raises `CommandConflictError`, which answers 409 `command_conflict`; the caller sends the request again with the same key.
 - **The position travels in the `X-Sequence-Position` header, never in the body** (ADR027). It is the value `wait_for_tracked_position` waits for, and the one a caller sends back to a view as `X-Sequence-Position-AtLeast`.
 - **The body holds only domain data.** A creating command answers with its minted id, by name, and nothing else (ADR025). Every other command answers with an empty body.
 - **A successful command answers 201, never 200.** Every command that succeeds appends events to the log, so the response *is* a creation — the verb in the slice name is beside the point (`UnsubscribeStudent` creates a `StudentUnsubscribed` event just as `RegisterCourse` creates a `CourseRegistered` one). Uniform status means a client never has to know which command it called to know what success looks like.
