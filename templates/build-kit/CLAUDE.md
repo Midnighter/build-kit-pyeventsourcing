@@ -562,7 +562,7 @@ Each is written **once** per project and is never a per-slice artefact. The last
    from typing import TYPE_CHECKING, Any, overload
 
    from eventsourcing.pydantic import DcbApplication
-   from fastapi import Request
+   from fastapi import Request  # noqa: TC002  # FastAPI resolves it at runtime.
 
    from snake_case({ProjectName}).shared.metadata import command_metadata
    from snake_case({ProjectName}).shared.telemetry import command_span, save_span
