@@ -30,7 +30,7 @@ code-generation time, never carried separately.
 | `{YYYY}` | the current year, matching the headers on existing modules | `2026` |
 | `{GetPath}` | any GET route the app already serves; `/livez` once a supervisor exists — it is the cheapest, making no store call | `/livez` |
 | `{CommandPath}` | any POST route that runs a command through `do()` | `/dogs/register` |
-| `{CommandBody}` | a valid request body for that route | `{"dogId": "DOG-2026-0042", "name": "Rex", "kennelLimit": 2}` (camelCase, as in the API) |
+| `{CommandBody}` | a valid request body for that route | `{"name": "Rex", "kennelLimit": 2}` (camelCase, as in the API; a creating command takes no id) |
 
 The Example column is a worked illustration only — every value comes from the
 project you are in, never from this table.

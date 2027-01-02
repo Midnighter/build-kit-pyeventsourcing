@@ -8,7 +8,7 @@ Placeholders below follow the build skills: `{ProjectName}` is `[project] name` 
 
 - **hatch** manages every Python environment. Never call `python`/`pip`/`pytest` directly — use `hatch run dev:<command>` or `hatch shell dev`. Each test suite has its own env: `unit-tests`, `acceptance-tests`, `integration-tests`, `documentation-tests`.
 - **Run a suite as `hatch run <env>:run`.** Each of those four envs defines its own `run` script that runs that suite's directory with coverage. Running the whole set is four invocations, one per env; there is no single command that runs everything.
-- **Narrow a run as `hatch run <env>:run -- <path>`**, for example `hatch run unit-tests:run -- tests/unit/test_projection.py -q`. The path is relative to the project root. Any argument replaces the coverage flags; flags alone (`-- -x`) still run only that suite.
+- **Narrow a run as `hatch run <env>:run -- <path>`**, for example `hatch run unit-tests:run -- tests/unit/test_view.py -q`. The path is relative to the project root. Any argument replaces the coverage flags; flags alone (`-- -x`) still run only that suite.
 - **Arguments always follow `--`**, so hatch cannot mistake one for its own option.
 - **Always go through `<env>:run`, never call `pytest` in a suite's env yourself.** `[tool.pytest.ini_options] testpaths = ["tests"]` is global, so a bare `pytest` collects **every** suite from inside a single suite's env — where the other suites' dependencies are absent, and where the duplicate basenames below collide. The `run` scripts narrow `testpaths` to their own suite.
 - **pre-commit** runs on every commit. All hooks must pass; the list is authoritative in `.pre-commit-config.yaml`.
@@ -35,7 +35,7 @@ Every new Python module must satisfy these before it can be committed:
 ## FastAPI / Pydantic gotchas
 
 - **Depend on `Annotated[T, Depends(...)]`, not `T = Depends(...)`.** The old form trips `FAST002` and `B008`.
-- **Pass `body.model_dump()` to a slice, never `model_dump(by_alias=True)`.** The first keys by the Python names a `Slice` accepts, the second by the camelCase API names. See *API names*.
+- **Pass `body.model_dump()` to a slice, never `model_dump(by_alias=True)`.** The first keys by the Python names a slice accepts, the second by the camelCase API names. See *API names*.
 - **Pydantic model fields need runtime type imports.** `from __future__ import annotations` + PEP 563 is fine for everything *except* types that appear as `BaseModel` fields — Pydantic can't rebuild the schema when the class is under `TYPE_CHECKING`. Import such types at runtime and silence `TC003` with a `# noqa: TC003` comment on that specific line.
 - **Dependency factories read from `request.state`, never `lru_cache`.** `get_application` (state-change / on-demand views) and per-slice view getters such as `get_snake_case({SliceName})_view` (materialized views) read the object the lifespan already yielded into `request.state` — they don't construct or cache anything themselves. `lru_cache` has no teardown hook and would pin the first test's instance across every later test; since nothing here uses it, integration tests need no `dependency_overrides` at all.
 - **A dependency that sets a contextvar must be `async def`.** A sync `def` dependency runs in the threadpool on a copied context, so the value never reaches the route — silently. See *Authentication and authorisation*.
@@ -52,7 +52,7 @@ OpenTelemetry covers three seams the library gives no help with: the command pat
   - `consumer_span(envelope, name)` — used by a view policy's `process_event` and an automation's `policy()`.
   - `instrument_recorder(app)` — wraps `app.recorder.append`/`.read` at the instance level. Call it **after** `{ProjectName}App()` is constructed; `recorder` is set in `__init__`.
 - **Off by default, and that is a no-op tracer, not a cheat.** With no endpoint configured no `TracerProvider` is ever installed and `get_tracer()` returns a proxy to `NoOpTracer` — no exporter threads, no network, no I/O. It is *not* literally free: every no-op span still does one `contextvars` attach/detach. Cheap enough to leave in hot paths, not cheap enough to claim "zero overhead".
-- **`application.py` gains exactly two written-once overrides: `do()` and `save()`.** These are the only exceptions to *"`application.py` is never edited"* — and they are written **once**, not per slice. Adding a slice still touches `main.py` only. `do()` runs the library's `do()` inside `command_metadata()` and `command_span`, because `trigger_event` fires inside `execute()`. `save()` runs the library's `save()` inside `save_span`, which is what covers an automation's append: its processor calls `save()` and never `do()`.
+- **`application.py` gains exactly two written-once overrides: `do()` and `save()`.** These are the only exceptions to *"`application.py` is never edited"* — and they are written **once**, not per slice. Adding a slice never touches it. `do()` runs the library's `do()` inside `command_metadata()` and `command_span`, because `trigger_event` fires inside `execute()`. `save()` runs the library's `save()` inside `save_span`, which is what covers an automation's append: its processor calls `save()` and never `do()`.
 - **Every save gets a span**, named `save {SliceName}`, or `checkpoint {processor}` when a processor saves only its tracking position. The library's `do()` calls `self.save()`, so a route's save span is a child of its command span; a processor's save roots a trace of its own, joined to its consumer span by `correlation_id`.
 - **`do()` serves commands and on-demand view replays both, so dispatch the span name.** `isinstance(s, CommandSlice)` gets a command span; anything else is a replay. A blanket `command_span` around `do()` mislabels every on-demand view query.
 - **Trace context travels in `Tagged.metadata`, via `set_metadata`** — never by mutating events one at a time. `metadata` defaults from a contextvar, so every event constructed inside that block inherits the `traceparent` automatically, and it round-trips through the store (a `jsonb` column under Postgres) to reach the consumer.
@@ -84,39 +84,48 @@ Every command can be retried without recording twice: the client names the reque
 
 `src/snake_case({ProjectName})/shared/idempotency.py` is shared runtime, written once at *First-time project setup*. The module and its tests are in **`.build-kit/references/idempotency.md`** — copy them from there rather than deriving them from the rules below, which say how a slice uses the module, not how it is written. Same repair rule as `telemetry.py`: a project missing it was set up incompletely, so create it and its wiring first and commit as a `chore:`.
 
-- **Every command route requires the key.** It takes `key: IdempotencyKey`, declares `status_code=status.HTTP_201_CREATED` and `responses=COMMAND_RESPONSES`, and returns `command_response(...)`. The dependency answers a missing or malformed key with 400, `install_idempotency()` echoes the key on every response, and both the required header and the echo reach the OpenAPI spec without anything more in the route.
+- **Every command route requires the key** (a webhook derives its own, below). It takes `key: IdempotencyKey`, declares `status_code=status.HTTP_201_CREATED` and `responses=COMMAND_RESPONSES`, and returns `command_response(...)`. The dependency answers a missing or malformed key with 400, `install_idempotency()` echoes the key on every response, and both the required header and the echo reach the OpenAPI spec without anything more in the route.
 - **Every command slice subclasses `IdempotentSlice`.** It calls `super().__init__(idempotency_key)`, adds `*self.key_tags()` to the tags of every event it records, and adds `*self.key_selectors()` to its consistency boundary. The key is a constructor argument because the decision depends on it, so a test passes it like any other.
 - **Only `recorded_under_key()` identifies the original event.** An `@event` handler receives every event the boundary selects, and only its fields. On an existing entity, the event of the retried command therefore looks like any earlier one of its type. The base class notes the key's tag in each event's metadata, and the handler asks for it. The tag in the boundary is still what deduplicates; the metadata only tells the events apart.
 - **`execute()` checks for a replay before any domain rule.** The rule that let the original through often refuses it now, as a full cart or an already cancelled licence does. Compare what the request carries with the earlier event's fields: if they differ, raise `IdempotencyKeyReused`, which answers 422 `idempotency_key_reused`; if they match, call `self.replay()` and return. Compare the entity's id too when the event records it.
-- **A replay answers like the original.** `do()` returns 0 for it and `save()` overwrites `last_known_position` with that 0, so `replay()` keeps the position first. `command_response()` then answers 201 with that position, which is the store's head at the retry and so at or after the original. A creating command mints a new id on every request, so it compares every field but that one, and takes the id from the earlier event.
+- **A replay answers like the original.** `do()` returns 0 for it and `save()` overwrites `last_known_position` with that 0, so `replay()` keeps the position first. `command_response()` then answers as it did the first time, 201 or a webhook's 202, with that position, which is the store's head at the retry and so at or after the original. A creating command mints a new id on every request, so it compares every field but that one, and takes the id from the earlier event.
 - **Once a principal is known, the tag is scoped to it.** With `principal_id` in the metadata context, as the auth dependency puts it there, the tag is `idempotency:{principal_id}:{key}`, so one caller's key never replays another's command. Without it, the tag is `idempotency:{key}`.
 - **A concurrent duplicate fails the append condition.** Both requests read before either records, and the second `save()` raises `IntegrityError`. Running a fresh slice then replays the first. The route template of `build-state-change` holds that retry.
-- **A webhook derives its key.** The sender knows nothing of `Idempotency-Key`, so the route takes `key: Annotated[UUID, Depends(webhook_key("webhook-id"))]`, naming the header that holds the sender's delivery id. The key is derived from that id and the route's path, the id itself is never stored, and nothing is echoed. Renaming a webhook's path therefore forgets its earlier deliveries.
+- **A webhook derives its key.** The sender knows nothing of `Idempotency-Key`, so the route takes `key: Annotated[UUID, Depends(webhook_key("webhook-id"))]`, naming the header that holds the sender's delivery id. The key is derived from that id and the route's path, the id itself is never stored, and nothing is echoed. Renaming a webhook's path therefore forgets its earlier deliveries. The route declares `status_code=status.HTTP_202_ACCEPTED` and `responses=WEBHOOK_RESPONSES`, and returns `command_response(..., status_code=status.HTTP_202_ACCEPTED)`, for a redelivery too; see *Command outcomes*.
 - **Automations need no key.** Their tracking position already deduplicates them, so the command slice of an automation stays a plain `CommandSlice`.
 - **Given events in a test carry the tag twice**, among the tags and as `metadata={IDEMPOTENCY_TAG_KEY: "idempotency:<key>"}`. Without the metadata the slice takes the event for another command's.
 
-A command on an existing entity, here one that may legitimately repeat:
+A command on an existing entity, here one that may legitimately repeat. It verifies the cart's id with the event that opened the cart, and refuses with the `CartFull` of *Domain rejections*:
 
 ```python
 MAX_ITEMS = 3
 
 
 class AddItemSlice(IdempotentSlice):
-    """Add an item to a cart that has room for it."""
+    """
+    Add an item to a cart that has room for it.
+
+    The cart id is known when the event that opened the cart carries it.
+    """
 
     def __init__(self, cart_id: UUID, sku: str, idempotency_key: UUID) -> None:
         super().__init__(idempotency_key)
         self.cart_id = cart_id
         self.sku = sku
+        self.opened = False
         self.items = 0
         self.earlier: tuple[UUID, str] | None = None
 
     def consistency_boundary(self) -> list[Selector]:
-        """Select the cart's items and whatever this key recorded."""
+        """Select the cart, its items and whatever this key recorded."""
         return [
-            Selector(types=[ItemAdded], tags=[f"cart:{self.cart_id}"]),
+            Selector(types=[CartOpened, ItemAdded], tags=[f"cart:{self.cart_id}"]),
             *self.key_selectors(),
         ]
+
+    @event(CartOpened)
+    def _(self) -> None:
+        self.opened = True
 
     @event(ItemAdded)
     def _(self, cart_id: UUID, sku: str) -> None:
@@ -131,9 +140,10 @@ class AddItemSlice(IdempotentSlice):
                 raise IdempotencyKeyReused
             self.replay()
             return
+        if not self.opened:
+            raise NotFoundError
         if self.items >= MAX_ITEMS:
-            msg = "cart_full"
-            raise ValueError(msg)
+            raise CartFull
         self.trigger_event(
             ItemAdded,
             [f"cart:{self.cart_id}", *self.key_tags()],
@@ -146,7 +156,14 @@ class AddItemSlice(IdempotentSlice):
     "/carts/{cartId}/add-item",
     status_code=status.HTTP_201_CREATED,
     response_class=Response,  # No body, so the spec declares none.
-    responses=COMMAND_RESPONSES,
+    responses={
+        **COMMAND_RESPONSES,
+        status.HTTP_404_NOT_FOUND: {"description": "No such cart."},
+        status.HTTP_409_CONFLICT: {
+            **COMMAND_RESPONSES[status.HTTP_409_CONFLICT],
+            "description": CartFull.problem_type,
+        },
+    },
     operation_id="add_item",
 )
 async def add_item(
@@ -157,7 +174,11 @@ async def add_item(
 ) -> Response:
     """Add an item to a cart."""
     slice_ = AddItemSlice(cart_id, body.sku, key)
-    return command_response(app.do(slice_), slice_)
+    try:
+        recorded = app.do(slice_)
+    except NotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND) from exc
+    return command_response(recorded, slice_)
 ```
 
 A creating command differs in three places: its handler keeps the original id (`self.cart_id = cart_id`) along with the compared fields, its route declares `response_model=` in place of `response_class=`, and it passes the body, read from the slice after `do()`:
@@ -225,7 +246,7 @@ nothing else legitimately has no `auth.py`.
   and refused, and omits the `WWW-Authenticate` challenge RFC 7235 requires. Take the
   `None` and raise the 401 yourself. Keep the split honest throughout: **401 = not
   identified** (missing or malformed credential), **403 = identified and refused**.
-- **An automation's events carry no principal, deliberately.** A projection thread has no
+- **An automation's events carry no principal, deliberately.** A processor's thread has no
   request and no caller, so there is nothing to record; `causation_id` already leads a
   reader back to the authenticated event that triggered it. Inventing a `system` principal
   would assert an authentication that never took place. Assert the *absence* in a test, so
@@ -249,11 +270,11 @@ nothing else legitimately has no `auth.py`.
 
 - **No `__init__.py` under `tests/`.** Pytest doesn't need it; adding them is unwanted clutter. The consequence is that test modules are imported by basename, and a slice contributes `test_snake_case({SliceName}).py` to *both* `tests/acceptance/` and `tests/integration/` — so any single collection spanning both suites aborts with `import file mismatch`. That is the second reason a suite is run by its own `run` script and never by a bare `pytest` (see *Tooling*), and it is not a defect to "fix" by adding package markers.
 - **`@pytest.fixture`** — no parentheses (`PT001`).
-- **`tests/acceptance/`** — for `Slice`-based slices (state-change, on-demand view), given/when/then tests using `eventsourcing.dcb.gwt`. For `Projection`-based slices (automation, materialized view), GWT cannot drive a `Projection`: construct the view and projection directly and call `process_event` yourself — no `DcbApplication`, no runner, no background thread.
+- **`tests/acceptance/`** — for `CommandSlice` and `QuerySlice` slices (state-change, on-demand view), given/when/then tests using `eventsourcing.testing.slices`. For slices with a processor (automation, materialized view), GWT cannot drive a policy: construct it and call `process_event` yourself — no `EventProcessor`, no background thread. See *Testing DCB code*.
 - **`tests/integration/`** — API-level tests using `fastapi.testclient.TestClient` against the real `create_app()`, via the shared `client` fixture in `tests/integration/conftest.py`. Never build a local `FastAPI()`: testing the real app is what catches route-prefix collisions between slices.
-- **`tests/unit/`** and **`tests/documentation/`** — reserved for their respective purposes. Add real tests as soon as there's non-trivial logic to cover (a `Slice`'s `_tags()`, a validation branch, a runnable doctest); a placeholder test is only a stopgap for a suite that's genuinely empty so far, never a step to perform on principle.
+- **`tests/unit/`** and **`tests/documentation/`** — reserved for their respective purposes. Add real tests as soon as there's non-trivial logic to cover (a slice's `_tags()`, a validation branch, a runnable doctest); a placeholder test is only a stopgap for a suite that's genuinely empty so far, never a step to perform on principle.
 - **`with TestClient(app) as client:`, not a bare `TestClient(app)`,** whenever the app defines a `lifespan`. The `with` block is what drives the lifespan context manager; without it the state the lifespan yields never exists and every route raises `AttributeError` on `request.state.dcb_app`.
-- **Never `time.sleep` to wait for a background thread.** `TrackingRecorder.wait(context_name, notification_id, timeout)` exists for this — call it on the **view**, never on a runner (the supervisor may already have replaced it). It blocks the calling thread, not the event loop — safe to call from a sync test against an async app.
+- **Never `time.sleep` to wait for a background thread.** `wait_for_tracked_position(context_name, position, timeout=5)` exists for this; `timeout` is keyword-only. Call it on the **view**, or for an automation on the event store's `recorder`, never on a processor (the supervisor may already have replaced it). It blocks the calling thread, not the event loop — safe to call from a sync test against an async app.
 - **Integration tests need `httpx2`** in the `integration` dependency group and a matching `integration-tests` hatch env.
 
 ## First-time project setup
@@ -268,6 +289,7 @@ The shared runtime and the entrypoints are these modules under `src/snake_case({
 | `context/__init__.py` | setup |
 | `shared/__init__.py` | setup |
 | `shared/api.py` | setup |
+| `shared/problem.py` | setup |
 | `shared/idempotency.py` | setup |
 | `shared/command.py` | setup |
 | `shared/metadata.py` | setup |
@@ -305,8 +327,76 @@ Each is written **once** per project and is never a per-slice artefact. The last
            validate_by_alias=True,
        )
    ```
-4. **Create `src/snake_case({ProjectName})/shared/idempotency.py`** — copy it from **`.build-kit/references/idempotency.md`**, which holds the whole module verbatim.
-5. **Create `src/snake_case({ProjectName})/shared/command.py`** — what every command route declares in the OpenAPI spec, and how it answers. State-change slices subclass `IdempotentSlice` from `idempotency.py`, so there is no base class here. See *Command outcomes* and *Idempotency* below.
+4. **Create `src/snake_case({ProjectName})/shared/problem.py`** — the base of every refusal that the API answers as problem+json, and the one handler that answers them. Domain errors subclass `DomainError`, and the idempotency errors share its base. See *Domain rejections* below.
+   ```python
+   # Copyright {YYYY} {ProjectAuthor}
+   """Answer every refusal of a well-formed request as problem+json (RFC 9457)."""
+
+   from typing import Any, ClassVar
+
+   from fastapi import FastAPI, Request, status
+   from fastapi.responses import JSONResponse
+
+   from snake_case({ProjectName}).shared.api import ApiModel
+
+   PROBLEM_DOCS_URL = "/docs"
+
+
+   class Problem(ApiModel):
+       """The body of a problem+json response."""
+
+       type: str
+       title: str
+       status: int
+       detail: str
+       instance: str
+
+
+   PROBLEM_CONTENT: dict[str, Any] = {
+       "application/problem+json": {"schema": Problem.model_json_schema()},
+   }
+
+
+   class ProblemError(Exception):
+       """A refusal that the API answers as problem+json."""
+
+       status_code: ClassVar[int]
+       problem_type: ClassVar[str]
+       title: ClassVar[str]
+       detail: ClassVar[str]
+
+
+   class DomainError(ProblemError):
+       """A business rule refused a well-formed command."""
+
+       status_code = status.HTTP_409_CONFLICT
+
+
+   async def _answer_problem(request: Request, exc: Exception) -> JSONResponse:
+       """Answer a `ProblemError` as problem+json linking the documentation."""
+       assert isinstance(exc, ProblemError)  # noqa: S101
+       problem = Problem(
+           type=exc.problem_type,
+           title=exc.title,
+           status=exc.status_code,
+           detail=exc.detail,
+           instance=request.url.path,
+       )
+       link = f'<{PROBLEM_DOCS_URL}>; rel="describedby"; type="text/html"'
+       return JSONResponse(
+           problem.model_dump(),
+           status_code=exc.status_code,
+           headers={"Link": link},
+           media_type="application/problem+json",
+       )
+
+
+   def install_problems(app: FastAPI) -> None:
+       """Answer every `ProblemError`, whichever module raises it."""
+       app.add_exception_handler(ProblemError, _answer_problem)
+   ```
+5. **Create `src/snake_case({ProjectName})/shared/idempotency.py`** — copy it from **`.build-kit/references/idempotency.md`**, which holds the whole module verbatim.
+6. **Create `src/snake_case({ProjectName})/shared/command.py`** — what every command route declares in the OpenAPI spec, and how it answers. State-change slices subclass `IdempotentSlice` from `idempotency.py`, so there is no base class here. See *Command outcomes* and *Idempotency* below.
    ```python
    # Copyright {YYYY} {ProjectAuthor}
    """Declare what every command route answers, and answer it."""
@@ -317,15 +407,11 @@ Each is written **once** per project and is never a per-slice artefact. The last
    from fastapi.responses import JSONResponse
 
    from snake_case({ProjectName}).shared.api import POSITION_HEADER
-   from snake_case({ProjectName}).shared.idempotency import Problem
+   from snake_case({ProjectName}).shared.problem import PROBLEM_CONTENT
 
    if TYPE_CHECKING:
        from snake_case({ProjectName}).shared.api import ApiModel
        from snake_case({ProjectName}).shared.idempotency import IdempotentSlice
-
-   _PROBLEM_CONTENT: dict[str, Any] = {
-       "application/problem+json": {"schema": Problem.model_json_schema()},
-   }
 
    COMMAND_RESPONSES: dict[int | str, dict[str, Any]] = {
        status.HTTP_201_CREATED: {
@@ -344,7 +430,11 @@ Each is written **once** per project and is never a per-slice artefact. The last
            "description": (
                "The idempotency key, or a webhook's delivery id, is missing or invalid."
            ),
-           "content": _PROBLEM_CONTENT,
+           "content": PROBLEM_CONTENT,
+       },
+       status.HTTP_409_CONFLICT: {
+           "description": "A business rule refused the command.",
+           "content": PROBLEM_CONTENT,
        },
        status.HTTP_422_UNPROCESSABLE_CONTENT: {
            "description": (
@@ -352,9 +442,20 @@ Each is written **once** per project and is never a per-slice artefact. The last
                "different request."
            ),
            "content": {
-               **_PROBLEM_CONTENT,
+               **PROBLEM_CONTENT,
                "application/json": {"schema": {"type": "object"}},
            },
+       },
+   }
+
+   # A webhook answers 202 where a command answers 201: the external event is
+   # accepted, and the domain's command runs later, in an automation.
+   WEBHOOK_RESPONSES: dict[int | str, dict[str, Any]] = {
+       status.HTTP_202_ACCEPTED: COMMAND_RESPONSES[status.HTTP_201_CREATED],
+       **{
+           code: response
+           for code, response in COMMAND_RESPONSES.items()
+           if code != status.HTTP_201_CREATED
        },
    }
 
@@ -363,18 +464,21 @@ Each is written **once** per project and is never a per-slice artefact. The last
        recorded: int,
        slice_: IdempotentSlice,
        body: ApiModel | None = None,
+       *,
+       status_code: int = status.HTTP_201_CREATED,
    ) -> Response:
        """
-       Answer a command, and a retry of it, with 201 or 204.
+       Answer a command, and a retry of it.
 
        Args:
            recorded: What `do()` returned for the slice.
            slice_: The slice that `do()` ran.
            body: The response body of a creating command.
+           status_code: The answer when events were recorded. A webhook passes 202.
 
        Returns:
-           201 with the position when the command, now or originally, recorded
-           events, and 204 otherwise.
+           `status_code` with the position when the command, now or originally,
+           recorded events, and 204 otherwise.
 
        """
        position = recorded or slice_.replay_position
@@ -382,16 +486,16 @@ Each is written **once** per project and is never a per-slice artefact. The last
            return Response(status_code=status.HTTP_204_NO_CONTENT)
        headers = {POSITION_HEADER: str(position)}
        if body is None:
-           return Response(status_code=status.HTTP_201_CREATED, headers=headers)
+           return Response(status_code=status_code, headers=headers)
        return JSONResponse(
            body.model_dump(mode="json", by_alias=True),
-           status_code=status.HTTP_201_CREATED,
+           status_code=status_code,
            headers=headers,
        )
    ```
-6. **Create `src/snake_case({ProjectName})/shared/metadata.py`** — copy it from **`.build-kit/references/metadata.md`**, which holds the whole module verbatim. Do not derive it from the *Event metadata* section below; that section is the rationale, the reference file is the source. Create it now, unconditionally, for the same reason as `telemetry.py`: it costs nothing, and a project that ships without a `correlation_id` cannot retrofit one onto events already written.
-7. **Create `src/snake_case({ProjectName})/shared/telemetry.py`** — copy it from **`.build-kit/references/telemetry.md`**, which holds the whole module verbatim. Do not derive it from the *Observability* section above; that section is the rationale, the reference file is the source. Create it now, unconditionally: the dependencies are already declared, it costs nothing at runtime with no exporter configured, and a project that ships without it never acquires it later.
-8. **Create `src/snake_case({ProjectName})/shared/application.py`** — the one process-wide application. Import `DcbApplication` from `eventsourcing.pydantic`, **not** the generic `GenericDcbApplication` from `eventsourcing.application` — the Pydantic module wires the `Transcoder` this project needs. The `do()` and `save()` overrides are written **here, once**, and are not per-slice edits; see *Command outcomes* and *Observability*.
+7. **Create `src/snake_case({ProjectName})/shared/metadata.py`** — copy it from **`.build-kit/references/metadata.md`**, which holds the whole module verbatim. Do not derive it from the *Event metadata* section below; that section is the rationale, the reference file is the source. Create it now, unconditionally, for the same reason as `telemetry.py`: it costs nothing, and a project that ships without a `correlation_id` cannot retrofit one onto events already written.
+8. **Create `src/snake_case({ProjectName})/shared/telemetry.py`** — copy it from **`.build-kit/references/telemetry.md`**, which holds the whole module verbatim. Do not derive it from the *Observability* section above; that section is the rationale, the reference file is the source. Create it now, unconditionally: the dependencies are already declared, it costs nothing at runtime with no exporter configured, and a project that ships without it never acquires it later.
+9. **Create `src/snake_case({ProjectName})/shared/application.py`** — the one process-wide application. Import `DcbApplication` from `eventsourcing.pydantic`, **not** the generic `GenericDcbApplication` from `eventsourcing.application` — the Pydantic module wires the `Transcoder` this project needs. The `do()` and `save()` overrides are written **here, once**, and are not per-slice edits; see *Command outcomes* and *Observability*.
    ```python
    from typing import TYPE_CHECKING, Any, overload
 
@@ -443,7 +547,7 @@ Each is written **once** per project and is never a per-slice artefact. The last
        return request.state.dcb_app
    ```
    The library's `do()` returns the position for a command slice, 0 when it recorded nothing, and the advanced slice for a query slice. The span wraps the **whole** of it, because `trigger_event` fires inside `execute()` and the trace context must still be in scope when the events are constructed *and* when they are appended. It appends through `self.save()`, so the save span nests inside. `command_metadata()` is **outermost**, so `command_span` can read the `correlation_id` off the context for its span attribute.
-9. **Create `src/snake_case({ProjectName})/shared/view.py`** — the read side's counterpart to `command.py`: everything a view route needs to report the position it reflects. See *View positions* below for why each piece exists.
+10. **Create `src/snake_case({ProjectName})/shared/view.py`** — the read side's counterpart to `command.py`: everything a view route needs to report the position it reflects. See *View positions* below for why each piece exists.
    ```python
    from typing import Annotated, Any
 
@@ -516,8 +620,8 @@ Each is written **once** per project and is never a per-slice artefact. The last
        )
    ```
    `{ProjectName}App.default_context_name` is a **class** attribute, so `materialized_position` reads it without an application instance — which is what lets a materialized view's route keep depending on its view alone, with no `get_application`. Never re-declare that string in a route.
-10. **Create `src/snake_case({ProjectName})/shared/supervisor.py`** — copy it from **`.build-kit/references/supervisor.md`**, which holds the whole module verbatim.
-11. **Create `src/snake_case({ProjectName})/shared/__init__.py`** — the one import path for shared code outside `shared/`. It re-exports every public name of the modules above with a redundant alias, which tells ruff a re-export from an unused import. A public name added to a shared module gets its line here in the same commit.
+11. **Create `src/snake_case({ProjectName})/shared/supervisor.py`** — copy it from **`.build-kit/references/supervisor.md`**, which holds the whole module verbatim.
+12. **Create `src/snake_case({ProjectName})/shared/__init__.py`** — the one import path for shared code outside `shared/`. It re-exports every public name of the modules above with a redundant alias, which tells ruff a re-export from an unused import. A public name added to a shared module gets its line here in the same commit.
    ```python
    from snake_case({ProjectName}).shared.api import (
        POSITION_HEADER as POSITION_HEADER,
@@ -529,10 +633,10 @@ Each is written **once** per project and is never a per-slice artefact. The last
    )
    from snake_case({ProjectName}).shared.command import (
        COMMAND_RESPONSES as COMMAND_RESPONSES,
+       WEBHOOK_RESPONSES as WEBHOOK_RESPONSES,
        command_response as command_response,
    )
    from snake_case({ProjectName}).shared.idempotency import (
-       IDEMPOTENCY_DOCS_URL as IDEMPOTENCY_DOCS_URL,
        IDEMPOTENCY_KEY_HEADER as IDEMPOTENCY_KEY_HEADER,
        IDEMPOTENCY_TAG_KEY as IDEMPOTENCY_TAG_KEY,
        MAX_DELIVERY_ID_LENGTH as MAX_DELIVERY_ID_LENGTH,
@@ -544,7 +648,6 @@ Each is written **once** per project and is never a per-slice artefact. The last
        IdempotentSlice as IdempotentSlice,
        MalformedIdempotencyKeyError as MalformedIdempotencyKeyError,
        MissingIdempotencyKeyError as MissingIdempotencyKeyError,
-       Problem as Problem,
        idempotency_key as idempotency_key,
        install_idempotency as install_idempotency,
        parse_idempotency_key as parse_idempotency_key,
@@ -562,6 +665,14 @@ Each is written **once** per project and is never a per-slice artefact. The last
        created_at as created_at,
        new_correlation_id as new_correlation_id,
        sanitise_correlation_id as sanitise_correlation_id,
+   )
+   from snake_case({ProjectName}).shared.problem import (
+       PROBLEM_CONTENT as PROBLEM_CONTENT,
+       PROBLEM_DOCS_URL as PROBLEM_DOCS_URL,
+       DomainError as DomainError,
+       Problem as Problem,
+       ProblemError as ProblemError,
+       install_problems as install_problems,
    )
    from snake_case({ProjectName}).shared.supervisor import (
        MAX_FAILURES as MAX_FAILURES,
@@ -589,10 +700,10 @@ Each is written **once** per project and is never a per-slice artefact. The last
        view_headers as view_headers,
    )
    ```
-12. **Create `src/snake_case({ProjectName})/main.py`** — the lifespan opens the application and then `Processors`, which runs whichever registered processors belong in the API (see *Projection runners*).
+13. **Create `src/snake_case({ProjectName})/main.py`** — the lifespan opens the application and then `Processors`, which runs whichever registered processors belong in the API (see *Projection runners*).
    ```python
-   from collections.abc import AsyncIterator
    from contextlib import asynccontextmanager
+   from typing import TYPE_CHECKING
 
    from fastapi import FastAPI
 
@@ -602,13 +713,17 @@ Each is written **once** per project and is never a per-slice artefact. The last
        {ProjectName}App,
        configure_telemetry,
        install_idempotency,
+       install_problems,
        instrument_app,
        instrument_recorder,
    )
 
+   if TYPE_CHECKING:
+       from collections.abc import AsyncIterator
+
 
    @asynccontextmanager
-   async def lifespan(app: FastAPI) -> AsyncIterator[dict]:
+   async def lifespan(_: FastAPI) -> AsyncIterator[dict]:
        """Run the application and this process's event processors."""
        with {ProjectName}App() as dcb_app:
            instrument_recorder(dcb_app)
@@ -622,14 +737,15 @@ Each is written **once** per project and is never a per-slice artefact. The last
        configure_telemetry()
        app = FastAPI(lifespan=lifespan)
        instrument_app(app)
+       install_problems(app)
        install_idempotency(app)
        app.add_middleware(MetadataMiddleware)
        return app
    ```
    Two orderings are load-bearing: `configure_telemetry()` comes **first** in `create_app()`, because `instrument_app` does nothing unless it finds the state that call sets; and `instrument_recorder(dcb_app)` comes **after** the application is constructed, because `recorder` is set in `__init__`.
 
-   A slice's build step adds its `include_router` line inside `create_app()` and, if it has a processor, its registration inside the lifespan. `health.py`'s router goes last, added with the project's first processor.
-13. **Create `src/snake_case({ProjectName})/worker.py`** — the entrypoint that compose runs as the `worker` service, and that the import contracts name. It runs the durable processors until it is stopped, and exits with status 1 if one fails for good. With none registered it idles, which keeps the service from restarting in a loop.
+   A slice's build step adds its `include_router` line inside `create_app()` and, if it has a processor, its registration inside the lifespan and in `worker.py`. `health.py`'s router goes last, added with the project's first processor.
+14. **Create `src/snake_case({ProjectName})/worker.py`** — the entrypoint that compose runs as the `worker` service, and that the import contracts name. It runs the durable processors until it is stopped, and exits with status 1 if one fails for good. With none registered it idles, which keeps the service from restarting in a loop.
    ```python
    import logging
    import signal
@@ -671,14 +787,19 @@ Each is written **once** per project and is never a per-slice artefact. The last
    if __name__ == "__main__":
        main()
    ```
-14. **Create `tests/integration/conftest.py`** with the shared `client` fixture only — slice-specific fixtures (ids, seeded histories) belong in each slice's own test module, not here.
+15. **Create `tests/integration/conftest.py`** with the shared `client` and `dcb_app` fixtures only — slice-specific fixtures (ids, seeded histories) belong in each slice's own test module, not here.
    ```python
-   from collections.abc import Iterator
+   from typing import TYPE_CHECKING
 
    import pytest
    from fastapi.testclient import TestClient
 
    from snake_case({ProjectName}).main import create_app
+
+   if TYPE_CHECKING:
+       from collections.abc import Iterator
+
+       from snake_case({ProjectName}).shared import {ProjectName}App
 
 
    @pytest.fixture
@@ -686,13 +807,19 @@ Each is written **once** per project and is never a per-slice artefact. The last
        """Run the app's lifespan and expose a TestClient bound to it."""
        with TestClient(create_app()) as client:
            yield client
+
+
+   @pytest.fixture
+   def dcb_app(client: TestClient) -> {ProjectName}App:
+       """Return the application that the client's requests record in."""
+       return client.app_state["dcb_app"]
    ```
-15. **Create `tests/unit/test_metadata.py`** and **`tests/integration/test_metadata.py`** — both in `.build-kit/references/metadata.md`. The unit tests pin the pure functions and the seeding rules; the middleware needs the integration suite, because `httpx` lives in the `integration` dependency group and because the claim worth testing — that the contextvar reaches the *route handler* — needs a live ASGI stack to be worth anything.
-16. **Create `tests/unit/test_telemetry.py`** — also in `.build-kit/references/telemetry.md`. These are real tests of real logic, not placeholders: they pin the no-op path, the idempotence of `instrument_recorder`, and that no wrapper swallows an exception. They must pass **without** `opentelemetry-sdk` installed, which is what proves the no-op path.
-17. **Create `tests/unit/test_view.py`** — real tests too, and the cheapest place to pin the position contract, since `is_behind` and `view_headers` are pure functions. Cover every branch: no `at_least` given, `current is None`, `current < at_least`, `current == at_least`, `current > at_least`, and that `view_headers(None)` omits `X-Sequence-Position` while still carrying `Cache-Control`. The two `None` cases mean opposite things — "no precondition" versus "nothing processed yet" — and a test that only exercises one of them will not catch them being collapsed.
+16. **Create `tests/unit/test_metadata.py`** and **`tests/integration/test_metadata.py`** — both in `.build-kit/references/metadata.md`. The unit tests pin the pure functions and the seeding rules; the middleware needs the integration suite, because `httpx` lives in the `integration` dependency group and because the claim worth testing — that the contextvar reaches the *route handler* — needs a live ASGI stack to be worth anything.
+17. **Create `tests/unit/test_telemetry.py`** — also in `.build-kit/references/telemetry.md`. These are real tests of real logic, not placeholders: they pin the no-op path, the idempotence of `instrument_recorder`, and that no wrapper swallows an exception. They must pass **without** `opentelemetry-sdk` installed, which is what proves the no-op path.
+18. **Create `tests/unit/test_view.py`** — real tests too, and the cheapest place to pin the position contract, since `is_behind` and `view_headers` are pure functions. Cover every branch: no `at_least` given, `current is None`, `current < at_least`, `current == at_least`, `current > at_least`, and that `view_headers(None)` omits `X-Sequence-Position` while still carrying `Cache-Control`. The two `None` cases mean opposite things — "no precondition" versus "nothing processed yet" — and a test that only exercises one of them will not catch them being collapsed.
 
     Also assert that **every documented response declares `X-Sequence-Position`** — the 200 and 425 in `VIEW_RESPONSES`, plus `NOT_FOUND_RESPONSE` — and that `VIEW_RESPONSES` holds *only* those two status codes, so 404 stays opt-in for the views that genuinely have an absence case. This is not busywork over a constant: a header the routes send but the spec omits is invisible to every generated client, and **no request-level test can catch it**, because the response the route actually returns is correct. The omission is only visible in `docs/openapi.json`, which nothing else asserts on.
-18. **Create `tests/unit/test_command.py`** — what a command route declares and how it answers. As for views, a header or status the routes send but the spec omits is invisible to every generated client, and no request-level test can catch it, so these read the spec of a route built for the purpose.
+19. **Create `tests/unit/test_command.py`** — what a command route declares and how it answers. As for views, a header or status the routes send but the spec omits is invisible to every generated client, and no request-level test can catch it, so these read the spec of a route built for the purpose.
    ```python
    # Copyright {YYYY} {ProjectAuthor}
    """Unit tests for what a command route declares and how it answers."""
@@ -707,6 +834,7 @@ Each is written **once** per project and is never a per-slice artefact. The last
        COMMAND_RESPONSES,
        IDEMPOTENCY_KEY_HEADER,
        POSITION_HEADER,
+       WEBHOOK_RESPONSES,
        ApiModel,
        IdempotencyKey,
        IdempotentSlice,
@@ -752,9 +880,9 @@ Each is written **once** per project and is never a per-slice artefact. The last
 
        @app.post(
            "/webhooks/thing-poked",
-           status_code=status.HTTP_201_CREATED,
+           status_code=status.HTTP_202_ACCEPTED,
            response_class=Response,
-           responses=COMMAND_RESPONSES,
+           responses=WEBHOOK_RESPONSES,
        )
        def poked(_key: Annotated[UUID, Depends(webhook_key("webhook-id"))]) -> None: ...
 
@@ -780,24 +908,38 @@ Each is written **once** per project and is never a per-slice artefact. The last
        assert parameter["required"] is True
 
 
-   def test_the_command_responses_are_declared(operations: dict[str, Any]) -> None:
-       """The position on 201, and problem+json for the key's two refusals."""
-       responses = operations["/things/poke"]["responses"]
+   @pytest.mark.parametrize(
+       ("path", "success", "other"),
+       [
+           ("/things/poke", "201", "202"),
+           ("/webhooks/thing-poked", "202", "201"),
+       ],
+   )
+   def test_the_command_responses_are_declared(
+       operations: dict[str, Any],
+       path: str,
+       success: str,
+       other: str,
+   ) -> None:
+       """The position on success, and problem+json for every refusal."""
+       responses = operations[path]["responses"]
 
-       position = responses["201"]["headers"][POSITION_HEADER]
+       position = responses[success]["headers"][POSITION_HEADER]
        assert position["schema"] == {"type": "integer"}
-       for refusal in ("400", "422"):
+       assert other not in responses
+       for refusal in ("400", "409", "422"):
            assert "application/problem+json" in responses[refusal]["content"]
        assert "application/json" in responses["422"]["content"]  # Validation errors.
 
 
    def test_only_a_command_declares_the_echo(operations: dict[str, Any]) -> None:
        """A command's responses carry the key back, and a webhook's do not."""
-       for code in ("201", "204", "422"):
-           command = operations["/things/poke"]["responses"][code]
-           webhook = operations["/webhooks/thing-poked"]["responses"][code]
-           assert IDEMPOTENCY_KEY_HEADER in command["headers"]
-           assert IDEMPOTENCY_KEY_HEADER not in webhook.get("headers", {})
+       command = operations["/things/poke"]["responses"]
+       webhook = operations["/webhooks/thing-poked"]["responses"]
+       for code in ("201", "204", "409", "422"):
+           assert IDEMPOTENCY_KEY_HEADER in command[code]["headers"]
+       for response in webhook.values():
+           assert IDEMPOTENCY_KEY_HEADER not in response.get("headers", {})
 
 
    @pytest.mark.parametrize(
@@ -830,14 +972,82 @@ Each is written **once** per project and is never a per-slice artefact. The last
        response = command_response(3, _Slice(uuid4()), _Body(thing_id=1))
 
        assert response.body == b'{"thingId":1}'
-   ```
-19. **Create `tests/unit/test_supervisor.py`** — also in `.build-kit/references/supervisor.md`.
-20. **Create `tests/unit/test_worker.py`** — also in `.build-kit/references/supervisor.md`.
-21. **Create `tests/unit/test_idempotency.py`** — also in `.build-kit/references/idempotency.md`.
-22. **Create `tests/integration/test_idempotency.py`** — also in `.build-kit/references/idempotency.md`.
-23. **Fill in the remaining `TODO` placeholders** in `README.md`, `mkdocs.yml`, and `docs/index.md` with the project's display name, in `compose.yaml` with its kebab-case name (`container_name`, `OTEL_SERVICE_NAME`, `POSTGRES_USER`, and the `pg_isready -U` user) and the `TODO_PERSISTENCE_MODULE` prefix with `{ProjectName}App`'s context name in upper case (the class name, `{PROJECTNAME}APP`, unless it sets `default_context_name`), and in the production `Dockerfile`'s `uvicorn --factory TODO.main:create_app` and in the `compose.yaml` `worker` service's `TODO.worker` with the package name. None of them block the checks, but resolve them as part of setup rather than leaving them for later.
 
-Do not create placeholder tests as part of this setup — see *Test layout* below. None of `tests/unit/test_metadata.py`, `tests/integration/test_metadata.py`, `tests/unit/test_telemetry.py`, `tests/unit/test_view.py`, `tests/unit/test_command.py`, `tests/unit/test_supervisor.py`, `tests/unit/test_worker.py`, `tests/unit/test_idempotency.py`, or `tests/integration/test_idempotency.py` is one.
+
+   @pytest.mark.parametrize(
+       ("recorded", "replayed", "code"),
+       [
+           (7, None, status.HTTP_202_ACCEPTED),
+           (0, 5, status.HTTP_202_ACCEPTED),
+           (0, None, status.HTTP_204_NO_CONTENT),
+       ],
+   )
+   def test_a_webhook_is_accepted_not_created(
+       recorded: int,
+       replayed: int | None,
+       code: int,
+   ) -> None:
+       """A redelivery is accepted like the first delivery."""
+       slice_ = _Slice(uuid4())
+       slice_.replay_position = replayed
+
+       response = command_response(
+           recorded,
+           slice_,
+           status_code=status.HTTP_202_ACCEPTED,
+       )
+
+       assert response.status_code == code
+   ```
+20. **Create `tests/integration/test_problem.py`** — a domain error reaches the client as 409 problem+json, through the handler that `create_app()` installs.
+   ```python
+   # Copyright {YYYY} {ProjectAuthor}
+   """Test that the application answers a domain error as problem+json."""
+
+   from fastapi import status
+   from fastapi.testclient import TestClient
+
+   from snake_case({ProjectName}).main import create_app
+   from snake_case({ProjectName}).shared import DomainError
+
+
+   class _RefusedError(DomainError):
+       """A rule only this test enforces."""
+
+       problem_type = "refused_by_test"
+       title = "Refused"
+       detail = "The rule refused the command."
+
+
+   def test_a_domain_error_answers_409_problem_json() -> None:
+       """The body names the reason, and links the documentation."""
+       app = create_app()
+
+       @app.post("/things/refuse")
+       def refuse() -> None:
+           raise _RefusedError
+
+       with TestClient(app) as client:
+           response = client.post("/things/refuse")
+
+       assert response.status_code == status.HTTP_409_CONFLICT
+       assert response.headers["Content-Type"] == "application/problem+json"
+       assert response.headers["Link"].startswith('</docs>; rel="describedby"')
+       assert response.json() == {
+           "type": "refused_by_test",
+           "title": "Refused",
+           "status": 409,
+           "detail": "The rule refused the command.",
+           "instance": "/things/refuse",
+       }
+   ```
+21. **Create `tests/unit/test_supervisor.py`** — also in `.build-kit/references/supervisor.md`.
+22. **Create `tests/unit/test_worker.py`** — also in `.build-kit/references/supervisor.md`.
+23. **Create `tests/unit/test_idempotency.py`** — also in `.build-kit/references/idempotency.md`.
+24. **Create `tests/integration/test_idempotency.py`** — also in `.build-kit/references/idempotency.md`.
+25. **Fill in the remaining `TODO` placeholders** in `README.md`, `mkdocs.yml`, and `docs/index.md` with the project's display name, in `compose.yaml` with its kebab-case name (`container_name`, `OTEL_SERVICE_NAME`, `POSTGRES_USER`, and the `pg_isready -U` user) and the `TODO_PERSISTENCE_MODULE` prefix with `{ProjectName}App`'s context name in upper case (the class name, `{PROJECTNAME}APP`, unless it sets `default_context_name`), and in the production `Dockerfile`'s `uvicorn --factory TODO.main:create_app` and in the `compose.yaml` `worker` service's `TODO.worker` with the package name. None of them block the checks, but resolve them as part of setup rather than leaving them for later.
+
+Do not create placeholder tests as part of this setup — see *Test layout* below. None of `tests/unit/test_metadata.py`, `tests/integration/test_metadata.py`, `tests/unit/test_telemetry.py`, `tests/unit/test_view.py`, `tests/unit/test_command.py`, `tests/integration/test_problem.py`, `tests/unit/test_supervisor.py`, `tests/unit/test_worker.py`, `tests/unit/test_idempotency.py`, or `tests/integration/test_idempotency.py` is one.
 
 ## Building a Slice
 
@@ -876,14 +1086,20 @@ Then route on `sliceType`:
 |---|---|---|
 | `STATE_CHANGE` | `build-state-change` | A `CommandSlice` plus its `POST` route |
 | `STATE_VIEW` | `build-state-view` | A read model plus its `GET` route |
-| `AUTOMATION` | `build-automation` | A `Projection` that reacts to events by issuing a command |
+| `AUTOMATION` | `build-automation` | A `DownstreamDcbPolicy` that reacts to events by issuing a command, which it holds in its own slice package |
 | `TRANSLATION` | `build-automation` | Read `description` and `notes` first; build what they ask for, an automation if they don't say |
 | `UNDEFINED` or missing | by content, first match | `processors` → `build-automation`; `readmodels` → `build-state-view`; `commands` → `build-state-change`; events only → *Event-only slices* |
 
-`build-state-view` then splits again, inside the skill: on-demand (the default — replay a
-`Slice` per request, no background thread) or materialized (a `Projection` kept up to date
-by a runner). The skill's own Steps 3–7 dispatch to `references/on-demand.md` or
-`references/materialized.md`; read exactly one.
+`build-state-view` then splits again, inside the skill: on-demand (the default — a
+`QuerySlice` replayed per request, no background thread) or materialized (a
+`ReadModelPolicy` that an `EventProcessor` keeps up to date). The skill's own Steps 3–7
+dispatch to `references/on-demand.md` or `references/materialized.md`; read exactly one.
+
+A slice with a processor registers it in `main.py` **and** `worker.py`, with
+`processors.add_view(name, create_policy)` for a materialized view or
+`processors.add_automation(name, PolicyClass)` for an automation. A view slice exports
+`create_policy()`, and an automation exports its policy class, which takes only the
+application. See *Projection runners*.
 
 Each skill begins with **Step 0 — Verify the shared runtime**, which re-checks the module
 list in *First-time project setup* above. Do not skip it, even on a project that has
@@ -933,8 +1149,9 @@ run-loop build, add `--slice <sliceId>` to both commands.
 ### Verify against slice.json
 
 Every command field, event field and specification in `slice.json` must appear in the code,
-and the code must have no field that `slice.json` lacks. Field names must match
-`slice.json`: exactly as written in the API, and in snake_case in Python (`itemId` →
+and the code must have no field that `slice.json` lacks. The id a creating command mints
+counts as covered by the response field that returns it (see *API addressing*). Field names
+must match `slice.json`: exactly as written in the API, and in snake_case in Python (`itemId` →
 `item_id`; see *API names*). This also applies when a `Done` slice comes back as `Planned`:
 diff it field by field instead of assuming it is already implemented.
 
@@ -960,28 +1177,27 @@ regeneration. If a hook rewrites files, stage them and commit again.
 ## pyeventsourcing DCB API quick reference
 
 - The class is `DcbApplication` (lowercase `cb`), not `DCBApplication`.
-- `Selector(types=[E], tags=[])` — `types` is a `Sequence`, not a set.
-- `app.do(slice_instance)` — pass an **instance**, not the class; `do()` internally calls `slice.execute()` with no arguments, so command arguments must live on `self`.
+- `app.do(slice_instance)` — pass an **instance**, not the class; `do()` internally calls `slice.execute()` with no arguments, so command arguments must live on `self`. An instance runs once: a second `do()` raises `ProgrammingError`.
 - **`@event` handlers receive only the fields they declare.** The library inspects the handler's signature and passes only the matching kwargs — so `def _(self): ...` and `def _(self, order_id: str): ...` are both valid on the same event type. Declare only the fields the handler actually needs.
 - **Selector tags ⊆ trigger tags.** Every tag a `consistency_boundary()` selector asks for must be present on the tags the emitting slice passes to `trigger_event(..., tags=...)`. If the selector's tags aren't a subset, the replay misses the event and the next command (or view) sees a history in which it never happened.
-- **`Selector(types=[], tags=[])` is not "no boundary" — it is "fail if *any* event exists anywhere."** An empty selector is a DCB append condition over the whole store, so two writes for unrelated entities in the same test collide with `IntegrityError`. Always scope `types`/`tags` to the entity, including in test-only emitting slices.
-- **`repository.save(slice_)` returns the `int` append position** — the same value `TrackingRecorder.wait` polls via `max_tracking_id`. Don't try to read it off `slice_.new_decisions`; `collect_events()` drains that list during `save()`.
+- **An empty selector is not "no boundary" — it is the whole store.** `do()` always advances a slice before it executes, so `Selector()`, or a boundary of `[]`, replays every event ever recorded into the slice, and the append raises `IntegrityError` if *any* event landed since that read. Two concurrent commands for unrelated entities then conflict. Always scope `types`/`tags` to the entity.
+- **`do()` returns the position** of the last event a command slice recorded, as an `int`, or 0 when it recorded nothing. It is the value `wait_for_tracked_position` waits for. For a query slice, `do()` returns the slice itself.
 
 ### Application wiring
 
-- **One `{ProjectName}App` per process**, created by the FastAPI lifespan in `src/snake_case({ProjectName})/main.py`; slices never subclass `DcbApplication`. Separate `DcbApplication()` instances each get their own in-memory store (`PERSISTENCE_MODULE` defaults to `eventsourcing.dcb.popo`), so per-slice applications silently cannot see each other's events — an event written through one endpoint would be invisible to the next.
+- **One `{ProjectName}App` per process**, created by the FastAPI lifespan in `src/snake_case({ProjectName})/main.py`; slices never subclass `DcbApplication`. Separate `DcbApplication()` instances each get their own in-memory store (`PERSISTENCE_MODULE` defaults to `eventsourcing.popo`), so per-slice applications silently cannot see each other's events — an event written through one endpoint would be invisible to the next.
 - **The lifespan *yields* `{"dcb_app": app}`; `get_application` reads `request.state.dcb_app`.** Starlette merges the yielded mapping into the lifespan scope state and shallow-copies it into every request scope, so handlers can't clobber it. Do not assign to `app.state` — it is a different object that never receives lifespan state.
 - **`DcbApplication` is a context manager.** Hold it with `with`, never `lru_cache` — the latter has no teardown hook, so `close()` (and, under Postgres, the connection-pool teardown) never runs.
-- **Adding a slice touches `main.py` only** — one router import plus one `include_router` line, appended to the block. Registration order is load-bearing when a literal segment could be matched by another route's path parameter; see *API addressing* → *Never let a literal segment sit where a path parameter could match it*. `application.py` is never edited *by a slice*, because `do()` is generic over any `Slice`. (The one process-wide `do()` override is written once and is not a per-slice edit — see *Command outcomes* and *Observability*.)
-- **Materialized views and automations use the shared application too.** They are *not* exempt. `ProjectionRunner` takes an application *class* and constructs its own instance, so it is unusable here — see *Projection runners* below for what to use instead.
+- **A slice with a route adds to `main.py` one router import and one `include_router` line**, appended to the block. A slice with a processor also registers it, in `main.py`'s lifespan and in `worker.py`. Registration order of routers is load-bearing when a literal segment could be matched by another route's path parameter; see *API addressing* → *Never let a literal segment sit where a path parameter could match it*. `application.py` is never edited *by a slice*, because `do()` is generic over every slice. (The process-wide `do()` and `save()` overrides are written once and are not per-slice edits — see *Observability*.)
+- **Materialized views and automations work on the same event store**, through an `EventProcessor`, which closes its upstream application and its policy when it closes. `supervise()` therefore builds each one inside `with`, over an application from `processor_app()`, stops it with `stop()`, and after an error rebuilds it rather than restarting it (ADR032). A slice never builds a processor; it registers with `Processors`. See *Projection runners*.
 
 ### API names
 
 The public API uses `slice.json`'s camelCase names; Python uses snake_case. Request bodies, responses, path and query parameters, and so `docs/openapi.json`, spell each name as `slice.json` does. Python code, slices, boundary tags and event `Decision` classes stay snake_case.
 
-- **Every request and response model subclasses `ApiModel`** from `snake_case({ProjectName}).shared`, nested ones included, never `BaseModel` directly. It puts `event_ids` on the wire as `eventIds`. Routes and tests still construct models with Python names; the same setting accepts a snake_case request body too, though the spec never shows those names. pyrefly does not report a missing or misspelled argument to these constructors, so only a test that runs the route catches one.
+- **Every request and response model subclasses `ApiModel`** from `snake_case({ProjectName}).shared`, nested ones included, never `BaseModel` directly. It puts `course_id` on the wire as `courseId`. Routes and tests still construct models with Python names; the same setting accepts a snake_case request body too, though the spec never shows those names. pyrefly does not report a missing or misspelled argument to these constructors, so only a test that runs the route catches one.
 - **Set `Field(alias=…)` wherever `to_camel(python_name)` differs from the `slice.json` name.** `item_id` becomes `itemId` and `sku` stays `sku`, so a `slice.json` that says `itemID` needs `item_id: str = Field(alias="itemID")`, and one that says `SKU` needs the same. Digits can surprise too: `is_2fa_enabled` becomes `is2FaEnabled`.
-- **Path and query parameters declare their alias.** The path template holds the `slice.json` name and the handler keeps snake_case: `"/licences/{licenceId}/cancel"` with `licence_id: Annotated[str, Path(alias="licenceId")]`, and `check_in: Annotated[date, Query(alias="checkIn")]` for a query parameter. A one-word name such as `guests` needs no alias. **A dependency that reads the same parameter declares the same alias**; without it, FastAPI reads a query parameter instead.
+- **Path and query parameters declare their alias.** The path template holds the `slice.json` name and the handler keeps snake_case: `"/licences/{licenceId}/cancel"` with `licence_id: Annotated[UUID, Path(alias="licenceId")]`, and `check_in: Annotated[date, Query(alias="checkIn")]` for a query parameter. A one-word name such as `guests` needs no alias. **A dependency that reads the same parameter declares the same alias**; without it, FastAPI reads a query parameter instead.
 - **Event `Decision` classes get no aliases, nor do types nested in them.** They are stored data, not the public API, and aliasing them would change what the event store writes.
 - **Integration tests send and assert camelCase keys.** Acceptance tests never touch JSON.
 
@@ -1018,7 +1234,7 @@ That is what makes an address checkable: a route whose entity segment disagrees 
   RegisterCourse       + /courses/              ->  register
   ```
   Keep a qualifier when dropping it would collide: if both `AdminCancelLicence` and `CustomerCancelLicence` exist, they are `admin-cancel` and `customer-cancel`, not two routes called `cancel`. Imperative verb, never a gerund or a noun — `cancel`, not `cancelling` or `cancellation`.
-- **A creating command keeps its id in the body.** `POST /courses/register` carries `courseId` as body data even when the client supplies it, because an id for a thing that does not exist yet is not an address. This is the one case where the id is *not* lifted to a path parameter.
+- **The backend mints a new entity's id** (ADR025). The route of a creating command calls `uuid4()`, passes the id to the slice for the boundary tag and the decision, and returns it by name in the 201 body, as in `{"courseId": "…"}`. The request has no id field, even where `slice.json` lists the id among the command's fields, and the response body holds nothing else. A webhook is the exception: it keeps the external system's ids, as the sender gave them.
 - **`{situation}`** — what the reader is looking at, not what the projection is called: `profile`, `itinerary`, `upcoming-arrivals`, `cancellation-context`. `ViewDogProfile` is the slice; `profile` is the situation.
 - **`{external-event}`** — the *external* event's own name, **past participle**, kebab-case: `student-registered`, `payment-settled`. Not an imperative. Read the board before choosing it: an automation slice fed from outside has an external event upstream of the automation and a command *downstream* of it, so the thing crossing the wire is the event, and the command is ours to issue afterwards. `POST /students/register` states the opposite — that the caller is instructing us and that we may decline — when in fact the upstream system has already decided and our only honest answers are "recorded" and "retry me". The endpoint's behaviour has to agree: a redelivery is absorbed, because a sender's retry is not a second registration.
 - **The OpenAPI tag names the entity, never the slice** — `tags=["{entities}"]` on the router, reusing the same pluralised, kebab-case entity kind as the path's `{entities}` segment. A tag is the only grouping a reader of `/docs` or a generated client gets, so one tag per slice groups nothing: it renders as a flat list of one-endpoint sections in build order. Tagging by entity puts every command and every view over a course under `courses`, whichever slice built it.
@@ -1028,7 +1244,13 @@ That is what makes an address checkable: a route whose entity segment disagrees 
   - **An inbound webhook is tagged `webhooks`, not by its entity** — the one deliberate exception. `/webhooks/` is an operational boundary rather than a naming one: these are the paths an external retry loop hammers, that need signature verification and at-least-once tolerance, and that no first-party client should ever call. Filing `student-registered` under `students` puts it in the group a student-facing client browses and implies it is theirs to call.
 - **The slice name still has to be traceable, so it lives in `operation_id`** — an explicit `operation_id="snake_case({SliceName})"` on the route. That, not the tag, is what links an endpoint back to the slice that built it in the generated spec.
 - **The full path goes on the decorator; the router carries no `prefix`.** One greppable path string per slice, no path parameters hidden in a prefix, and no trailing-slash wart.
-- **The entity id is a path parameter, not a body field**, whenever the command is nested under an *existing* entity. Drop it from the request model and pass it alongside: `{SliceName}Slice(licence_id=licence_id, **body.model_dump())`. A creating command is the exception noted above.
+- **The entity id is a path parameter, not a body field**, whenever the command is nested under an *existing* entity. Drop it from the request model and pass it alongside: `{SliceName}Slice(licence_id=licence_id, **body.model_dump())`. Type an id this backend minted as `UUID`, so a malformed one answers 422 before the slice runs.
+- **A command verifies every existing id it takes from a client**, before any domain rule. The usual check is that the command's own read returns at least one event for that id: an `@event` handler notes it, and `execute()` raises `NotFoundError` from `eventsourcing` otherwise, which the route answers with 404 and declares in `responses=`. This is guidance, not a rigid rule, so pick what fits what an unknown id would break:
+  - When the rule's own events can be absent for a known id, add the creating command's event to the boundary.
+  - A command that names several ids checks each one.
+  - An id that comes from outside this backend, such as a webhook sender's, or one that is harmless when unknown, needs no check.
+
+  State the choice in the slice's docstring, and test the refusal.
 - **Operational routes are exempt from the entity scheme, but not from tagging.** `/livez`, `/readyz` and anything like them are infrastructure, not domain — leave the path flat and tag them `infrastructure`, so `/docs` and generated clients group them apart from the domain surface rather than scattering them untagged.
 
 **Never let a literal segment sit where a path parameter could match it.** Starlette walks the route table in registration order and serves the **first full match**, so `GET /courses/{courseId}` registered before `GET /courses/catalogue` swallows every catalogue request and answers it from the *detail* handler with `course_id="catalogue"` — a 404 from the wrong route, with no warning at import time and no error in the log. Nothing in this kit enforces an ordering, and `include_router` lines are appended per slice, so the safe order today is an accident of build order rather than a property anyone maintains.
@@ -1048,20 +1270,37 @@ Addresses now take per-slice judgement, so nothing guarantees a rebuild lands on
 
 ### Command outcomes
 
-A command route answers with the ids of the events it recorded and the position they were appended at. Neither survives the library's own `do()`: `repository.save()` returns the `int` position and `do()` drops it, while `save()` internally calls `collect_events()`, which drains `new_decisions`. Both must be captured *between* `execute()` and `save()`.
+A command route answers with the position its events were appended at, and that position is the whole outcome. The library's `do()` returns it for a command slice: the position of the last event recorded, or 0 when the command recorded nothing. Nothing else is captured, and no event ids are returned (ADR026).
 
-- **`src/snake_case({ProjectName})/shared/command.py` is shared runtime, written once at *First-time project setup*** — never per-slice, and created before the slice if a project turns out to be missing it. Same rule as `telemetry.py` and `projection.py`. It holds `CommandOutcome` (a `NamedTuple` of `event_ids: tuple[UUID, ...]` and `position: int | None`), `CommandSlice`, and the `CommandResponse` body model, whose fields a caller reads as `eventIds` and `position`.
-- **`CommandSlice` is the base class for every state-change slice**; on-demand view slices stay on plain `Slice`. This is the only thing distinguishing the two kinds — the library gives them the same base — and it is what lets `do()` tell a command apart from a view replay.
-- **`CommandSlice.outcome` defaults to an empty outcome, not `None`.** A route then reads `outcome.position` without narrowing an optional first. It is a class attribute shared by every subclass, which is why both fields are immutable and `event_ids` is a tuple.
-- **The outcome rides on the slice, so `do()` keeps its `-> TSlice` signature.** Returning a union would break the base class contract and every on-demand view route, which depend on `do()` handing the perspective back.
-- **`position` is the append position — the last event of the batch.** It is the value `TrackingRecorder.wait(context_name, notification_id, timeout)` polls, which is what makes read-your-writes possible for a caller.
+- **`src/snake_case({ProjectName})/shared/command.py` is shared runtime, written once at *First-time project setup*** — never per-slice, and created before the slice if a project turns out to be missing it. Same rule as `telemetry.py`. It holds `COMMAND_RESPONSES`, `WEBHOOK_RESPONSES` and `command_response()`. Slices subclass the library's `CommandSlice`, through `IdempotentSlice` when a route runs them; on-demand view slices subclass `QuerySlice`.
+- **The position travels in the `X-Sequence-Position` header, never in the body** (ADR027). It is the value `wait_for_tracked_position` waits for, and the one a caller sends back to a view as `X-Sequence-Position-AtLeast`.
+- **The body holds only domain data.** A creating command answers with its minted id, by name, and nothing else (ADR025). Every other command answers with an empty body.
 - **A successful command answers 201, never 200.** Every command that succeeds appends events to the log, so the response *is* a creation — the verb in the slice name is beside the point (`UnsubscribeStudent` creates a `StudentUnsubscribed` event just as `RegisterCourse` creates a `CourseRegistered` one). Uniform status means a client never has to know which command it called to know what success looks like.
-- **Nothing recorded means HTTP 204.** `do()` skips `save()` when `new_decisions` is empty, so there is no position to report. Unreachable through the API while every slice either emits or raises — cover it with a unit test that drives a silent `CommandSlice` directly.
-- **An inbound webhook answers 202, not 201 — the one exception, and it is about who did the work.** A webhook route records the *external* event; the command the domain actually runs is issued later by the automation that follows it, so at the moment the response goes out the thing the sender named has not happened yet. 201 would claim it had. 202 says "recorded, and I will act on it", which is both true and what a webhook sender expects. The 204 branch is unchanged, and so is the body — the caller still gets a `position` and still polls the view with `X-Position-AtLeast`, which is the only way it can find out when the automation has caught up. Do not generalise this to ordinary command routes: their work *is* done when they answer.
+- **204 without the header means that the position is 0 and nothing was replayed.** A retry records nothing either, yet answers like the original; see *Idempotency*.
+- **An inbound webhook answers 202, not 201 — the one exception, and it is about who did the work.** A webhook route records the *external* event; the command the domain actually runs is issued later by the automation that follows it, so at the moment the response goes out the thing the sender named has not happened yet. 201 would claim it had. 202 says "accepted, and I will act on it", which is both true and what a webhook sender expects. The route declares `status_code=status.HTTP_202_ACCEPTED` and `responses=WEBHOOK_RESPONSES`, and returns `command_response(..., status_code=status.HTTP_202_ACCEPTED)`. A redelivery answers 202 too, and the 204 branch and the header are the same as for a command, so the caller can still poll a view to find out when the automation has caught up. Do not generalise this to ordinary command routes: their work *is* done when they answer.
+
+### Domain rejections
+
+A business rule that refuses a well-formed command is a conflict, not a malformed request. The slice raises a typed domain error, and the API answers it with 409 as `application/problem+json` (ADR013). 422 stays for a request that fails Pydantic validation, and for a reused idempotency key.
+
+```python
+class CartFull(DomainError):  # noqa: N818
+    """The cart has no room for another item."""
+
+    problem_type = "cart_full"
+    title = "Cart is full"
+    detail = "Remove an item before adding another."
+```
+
+- **One class per reason a command is refused**, subclassing `DomainError` from `snake_case({ProjectName}).shared`, in the slice's own package. Never raise `ValueError` for a domain rejection.
+- **You write each error's `problem_type` slug.** Clients branch on it, so it is public contract: name the reason in snake_case, and do not change it once published. `title` and `detail` are for people.
+- **One handler answers every one.** `install_problems()` in `create_app()` registers it, so a route has no `try`/`except` for a domain error.
+- **`COMMAND_RESPONSES` declares the 409.** A route that can refuse also names its slugs in that response's description, so they reach `docs/openapi.json`; see the route under *Idempotency*.
+- **Tests assert the class**, not a message: `then_raises(CartFull)`.
 
 ### View positions
 
-A command answers with the position its events landed at; a view answers with the position it *reflects*. Together those two numbers are what make read-your-writes checkable: a caller keeps the `position` from its 201 and polls the view until the view has reached it. Without this, a client that has just written cannot tell a stale read from a settled one, and — for a materialized view — cannot tell staleness from the entity genuinely not existing, because both read as 404.
+A command answers with the position its events landed at; a view answers with the position it *reflects*. Together those two numbers are what make read-your-writes checkable: a caller keeps the `X-Sequence-Position` of its command's answer and polls the view until the view has reached it. Without this, a client that has just written cannot tell a stale read from a settled one, and — for a materialized view — cannot tell staleness from the entity genuinely not existing, because both read as 404.
 
 The polling is the **client's** job, on whatever interval it likes. The server answers immediately, every time.
 
@@ -1069,17 +1308,17 @@ The polling is the **client's** job, on whatever interval it likes. The server a
 
 | View kind | Current position |
 |---|---|
-| On-demand (`Slice` replay) | `view.last_known_position`, set by `repository.advance()` inside `do()` |
-| Materialized (`TrackingRecorder`) | `materialized_position(view)` — i.e. `view.max_tracking_id(context_name)` |
+| On-demand (`QuerySlice` replay) | `view.last_known_position`, set by `repository.advance()` inside `do()` |
+| Materialized (`TrackingRecorder`) | `materialized_position(view)` — i.e. `view.max_tracked_position(context_name)` |
 
-- **`last_known_position` is the store head, not the boundary's last event.** `advance()` assigns it `read_response.head`, and with no `limit` both backends compute that as the global maximum position (`InMemoryDcbRecorder` returns `self.events[-1].position`; `postgres_tt` runs `SELECT MAX(id)`). That is what puts it on the same scale as a command's `position` — and it means **an on-demand view is caught up by construction**, so its check always passes. Keep the check anyway: a client must not have to know which kind of view it is talking to in order to poll it.
-- **Both are `int | None`, and `None` is not `0`.** For an on-demand view it means the store is empty; for a materialized one, that the projection has processed nothing yet. Undefined is not "at the beginning", so **omit `X-Current-Position` entirely** rather than sending a placeholder.
+- **`last_known_position` is the store head, not the boundary's last event.** `advance()` assigns it `read_response.head`, and with no `limit` every recorder computes that as the global maximum position (`POPODcbRecorder` returns `self.events[-1].position`, `PostgresDcbRecorder` runs `SELECT MAX(id)`, and UmaDB reports its head). That is what puts it on the same scale as a command's `position` — and it means **an on-demand view is caught up by construction**, so its check always passes. Keep the check anyway: a client must not have to know which kind of view it is talking to in order to poll it.
+- **Both are `int | None`, and `None` is not `0`.** For an on-demand view it means the store is empty; for a materialized one, that the projection has processed nothing yet. Undefined is not "at the beginning", so **omit `X-Sequence-Position` entirely** rather than sending a placeholder.
 - **The precondition is checked *before* the 404.** Reversed, a caller polling for the entity it just created gets 404 on the first attempt and stops. Staleness outranks absence.
 - **Not every view has a 404 to order against.** A *collection* view's absence is an empty collection at 200 — `/course-catalogue` over an empty store is a correct, complete answer, not a missing resource. Only a **single-entity** view has a genuine absence case, and only it raises the 404. Do not invent one to satisfy a template: an empty list that 404s tells a client the address is wrong when it is not. `VIEW_RESPONSES` therefore documents only 200 and 425; a single-entity route adds `responses={**VIEW_RESPONSES, status.HTTP_404_NOT_FOUND: NOT_FOUND_RESPONSE}`.
-- **Every documented response declares the header, not just the 200.** `X-Current-Position` on the 425 is the whole reason a client can size its next poll, and on the 404 it is how a poller distinguishes "not there yet" from "not there" — but a header the route sends and the spec omits is invisible to every generated client. That is why `_POSITION_HEADER_SPEC` is declared once and shared by all three entries rather than inlined into the 200.
-- **Never block in a route.** Do not reach for `view.wait()` here: it sleeps the *calling* thread, which in an `async def` route is the event loop, and even handed to a threadpool it pins one worker per waiting client. `wait()` is a test and lifespan tool. The route reports and returns.
-- **Views send `Cache-Control: no-store`**, which `view_headers()` does for you. This is load-bearing rather than tidiness: the request header changes the *status* without changing the body, so it does not fragment a shared cache key the way a query parameter would. A cache that stored the 200 could otherwise replay it to a caller whose `X-Position-AtLeast` was never met.
-- **The precondition travels in a header, not the address.** `X-Position-AtLeast` does not select a different resource — the representation is identical whatever the caller asks for; only the server's willingness to answer changes. That is a conditional request, in the same family as `If-None-Match`. The *API addressing* rules above are therefore untouched by this.
+- **Every documented response declares the header, not just the 200.** `X-Sequence-Position` on the 425 is the whole reason a client can size its next poll, and on the 404 it is how a poller distinguishes "not there yet" from "not there" — but a header the route sends and the spec omits is invisible to every generated client. That is why `_POSITION_HEADER_SPEC` is declared once and shared by all three entries rather than inlined into the 200.
+- **Never block in a route.** Do not reach for `view.wait_for_tracked_position()` here: it sleeps the *calling* thread, which in an `async def` route is the event loop, and even handed to a threadpool it pins one worker per waiting client. It is a test and supervisor tool. The route reports and returns.
+- **Views send `Cache-Control: no-store`**, which `view_headers()` does for you. This is load-bearing rather than tidiness: the request header changes the *status* without changing the body, so it does not fragment a shared cache key the way a query parameter would. A cache that stored the 200 could otherwise replay it to a caller whose `X-Sequence-Position-AtLeast` was never met.
+- **The precondition travels in a header, not the address.** `X-Sequence-Position-AtLeast` does not select a different resource — the representation is identical whatever the caller asks for; only the server's willingness to answer changes. That is a conditional request, in the same family as `If-None-Match`. The *API addressing* rules above are therefore untouched by this.
 - **Route handlers still add no telemetry.** Unchanged: the HTTP span comes from `FastAPIInstrumentor` and the command span from `do()`.
 
 ### Projection runners
@@ -1341,26 +1580,27 @@ def test_only_liveness_reports_a_dead_supervising_thread(client: TestClient) -> 
 
 ### Projections (materialized views)
 
-- **`Projection.topics` is a tuple of topic strings** (`get_topic(EventClass)`), not `Selector` instances. It filters what the subscription pulls before `process_event` is called.
-- **`match` on `envelope.decision`, not `envelope`.** `envelope` is a `TaggedEvent[Decision]`; the payload is `envelope.decision`. Keep a `case _:` wildcard even though `topics` already filters — `match` is exhaustive-by-branch, not exhaustive-by-topics.
-- **Every `process_event` branch must persist the tracking position** via `add_entry(..., tracking)` or `view.insert_tracking(tracking)`, whether or not the view changed. `wait()` polls `max_tracking_id`, which only advances when something records that `Tracking`; a branch that forgets it makes every later `wait()` hang until timeout.
-- **Tracking uniqueness is enforced by the recorder**, not the projection — reusing a `Tracking` notification id raises `eventsourcing.persistence.IntegrityError` from `_assert_tracking_uniqueness`. Use strictly increasing ids across events in a test.
-- **Set `Projection.name` explicitly.** It picks prefixed env vars and (for database-backed recorders) table names; the `__init_subclass__` default is the class's own `__name__`.
+- **A materialized view's policy is a `ReadModelPolicy`.** Its `topics` is a tuple of topic strings (`get_topic(EventClass)`), not `Selector` instances. It filters what the subscription pulls before `process_event` is called.
+- **`match` on `envelope.decision`, not `envelope`.** `envelope` is a `Tagged[Decision]`; the payload is `envelope.decision`. Keep a `case _:` wildcard even though `topics` already filters — `match` is exhaustive-by-branch, not exhaustive-by-topics.
+- **Every `process_event` branch must persist the tracking position**, whether or not the view changed: through the view method that takes `tracking`, or with `self.read_model.insert_tracking_info(tracking)`. `wait_for_tracked_position` polls `max_tracked_position`, which only advances when something records that `TrackingInfo`; a branch that forgets it makes a later wait for that event time out.
+- **Tracking uniqueness is enforced by the recorder**, not the policy — recording a position that is not greater than the last one raises `IntegrityError` from `eventsourcing`. Use strictly increasing positions across events in a test.
+- **Set `default_context_name` on the policy.** It picks prefixed env vars and (for database-backed recorders) table names; the default is the class's own `__name__`.
 
 ### Testing DCB code
 
-- GWT test helpers: `given(*TaggedEvent).when(slice_instance).then(*TaggedEvent)`. `then` compares `TaggedEvent` instances, not classes.
-- **`then(*expected)` only compares `.decision` and `.tags`** — it deliberately ignores the auto-generated `.uuid` field on each `TaggedEvent`. A raw `assert when.collected == [...]` does full dataclass equality *including* `.uuid` and spuriously fails even when decision/tags match. Always assert via `.then(...)`, not raw equality. If a test needs a field the slice generates itself (e.g. a timestamp), read it off `when.collected[0].decision.<field>` and feed it into the expected event.
-- **`given`/`when` only drive `Slice` objects** — they dispatch through `@event`-decorated handlers on the object passed to `when()`. A `Projection` is driven by `process_event` instead, so test it by constructing the view and projection directly and calling `process_event(envelope, Tracking(context_name, notification_id))` yourself. No runner, no background thread.
-- **Seed integration histories with `app.events.append(events=[...])`, not by driving other slices.** Passing raw `TaggedEvent`s keeps a slice's tests independent of other slices' validation rules, and permits histories a slice would legitimately refuse to emit. Omit `cb`/`after` to get an unconditional append (`DcbEventStore.append` builds a `DcbAppendCondition` only when one is given). Tags must still satisfy Selector tags ⊆ trigger tags, or the seeded events are silently invisible to the slice under test.
-- **This applies to runner-driven suites too** (materialized views, automations), where it replaces the older test-only emitting `Slice`. Seed through the **shared `{ProjectName}App`** the runner subscribes to — not through `runner.app`, which only worked when runners owned a private store. Two further gains over a `Slice`-based seed: `append()` returns the `int` position to pass straight to `wait()`, and because the append is unconditional, repeated seeds into the same entity's tags all succeed — no `repository.advance()` replay, no `IntegrityError`, and no `execute()`-before-`save()` step.
-- **Wait on the *view*, not the runner.** `TrackingRecorder.wait(context_name, notification_id, timeout)` takes an optional `interrupt`, so a test needs no runner reference: `view.wait(context_name=app.context_name, notification_id=position, timeout=5)`. This matches production, where the supervisor keeps runners private and only views reach routes. It raises `TimeoutError` on expiry. Automations still wait on `position + 1` to cover the command's own emitted event.
-- **`TaggedEvent.metadata` and `.uuid` round-trip through the store**, so a seed can set `metadata={"correlation_id": ...}` and the projection reads it back off the envelope. Returning the seeded `TaggedEvent` (not just its `Decision`) is what lets a test assert an emitted event's `causation_id == str(seed.uuid)`.
-- **Never write into a live runner's view from the test thread.** Calling `view.add_entry(entry, Tracking(app.context_name, position))` while a runner is subscribed races the subscription, which processes the same event and inserts the same `Tracking` — whichever write loses trips `IntegrityError` on the background thread, surfacing later out of `wait()` rather than at the call site. To simulate a crash, consume the position *before* any runner exists, then start one; that is also the faithful ordering, and why `drain()` runs before the runner is constructed.
-- **`app.events.read()` returns an iterator of `TaggedEvent`s**, not an object with an `.envelopes` attribute. Iterate it directly to assert on recorded events.
+- GWT test helpers: `from eventsourcing.testing.slices import given`, then `given(*Tagged).when(slice_instance).then(*Tagged)`. `then` compares `Tagged` instances, not classes.
+- **GWT is lazy.** `when()` only checks the boundary. The slice runs when `then()` or `then_raises()` is called, so a specification that stops at `when()` tests nothing. A refusal is `given(prior).when(slice_).then_raises(CartFull)`, and a query slice ends in `.then()`, which runs it and returns it: `view = given(prior).when(CartSlice(cart_id)).then()`. An instance runs once, so build a new one for each specification.
+- **`then(*expected)` only compares `.decision` and `.tags`** — it deliberately ignores the auto-generated `.event_id` and the metadata of each `Tagged`. There is no `when.collected` to read back. A value the slice would generate itself, such as a timestamp, makes the expected event unpredictable, so pass it to the slice as a constructor argument, as a route passes a minted id.
+- **`given`/`when` only drive command and query slices** — they dispatch through `@event`-decorated handlers on the object passed to `when()`. A policy is driven by `process_event` instead, so test it by constructing it and calling `process_event(envelope, TrackingInfo(context_name, position))` yourself. No `EventProcessor`, no background thread. Build a view's policy with the slice's `create_policy()` and assert on its `read_model`. Build an automation's policy over a `{ProjectName}App()`, append the trigger and its history to that application first, and assert on what it records. `process_event` alone sets no correlation or causation id; the processor does.
+- **Seed integration histories with `dcb_app.events.append([...])`, not by driving other slices.** Passing raw `Tagged` events keeps a slice's tests independent of other slices' validation rules, and permits histories a slice would legitimately refuse to emit. Omit `cb`/`after` to get an unconditional append (`DcbEventStore.append` builds a `DcbAppendCondition` only when one is given). Tags must still satisfy Selector tags ⊆ trigger tags, or the seeded events are silently invisible to the slice under test.
+- **This applies to processor-driven suites too** (materialized views, automations). Seed through `dcb_app`, the shared `{ProjectName}App` that the processors subscribe to over the in-memory store. `append()` returns the `int` position to pass straight to `wait_for_tracked_position`, and because an append with neither `cb` nor `after` is unconditional, repeated seeds into the same entity's tags all succeed.
+- **Wait on the *view*, not the processor.** A view is in the lifespan's state under its own key, and tracks under the application's context name: `client.app_state["snake_case({SliceName})_view"].wait_for_tracked_position({ProjectName}App.default_context_name, position, timeout=5)`. An automation tracks in the event store under its registered name: `dcb_app.recorder.wait_for_tracked_position("snake_case({AutomationName})", position, timeout=5)`, and its command's events land in the same append as that position, so they are there once the wait returns. Both raise `TimeoutError` on expiry, and `timeout` is keyword-only.
+- **`Tagged.metadata` and `.event_id` round-trip through the store**, so a seed can set `metadata={"correlation_id": ...}` and the policy reads it back off the envelope. The processor sets `correlation_id` and `causation_id` on an automation's events only when the trigger carries a `correlation_id`. Returning the seeded `Tagged` (not just its `Decision`) is what lets a test assert an emitted event's `causation_id == str(seed.event_id)`.
+- **Never write into a running processor's view from the test thread.** Calling `view.add_entry(entry, TrackingInfo(context_name, position))` while a processor is subscribed races it, as the processor records the same position for the same event — whichever write loses raises `IntegrityError`, possibly on the processor's thread, where the test does not see it. Seed events and let the processor project them.
+- **`app.events.read()` returns an iterator of `Tagged` events**, not an object with an `.envelopes` attribute. Iterate it directly to assert on recorded events.
 - **Each seeded fact is a fixture, declared in the test signature** — not a helper called from the test body. Fixtures compose (a richer history depends on a simpler one), ids get their own fixtures so arrangement and request body share one value, and each returns its `Decision` so the test can assert against what it arranged. This also makes ordering structural: pytest resolves the graph before the body runs.
 - **`repository.save()` is not a seeding API** — it takes a `Perspective` and derives an append condition from its `consistency_boundary()`/`last_known_position`. `app.events` is the `DcbEventStore`; that is the seeding primitive.
-- **Reach the app under test via `client.app_state["dcb_app"]`**, not `client.app.state` — the latter is a `State()` built in `Starlette.__init__` that never receives lifespan state and raises `AttributeError`.
+- **Reach the app under test through the `dcb_app` fixture**, which reads `client.app_state["dcb_app"]`, not `client.app.state` — the latter is a `State()` built in `Starlette.__init__` that never receives lifespan state and raises `AttributeError`.
 - **GWT refuses histories outside the consistency boundary.** Prior events on `given()` must carry tags overlapping the slice's `consistency_boundary()`, or `when()` raises `AssertionError("Consistency boundary wouldn't have selected: ...")`. This is deliberate — but it means cross-entity isolation ("another entity's events don't leak into this one") can't be proven at the acceptance level. That property belongs in the integration suite.
 
 ## Regenerating lock files

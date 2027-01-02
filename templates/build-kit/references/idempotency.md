@@ -48,12 +48,12 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from eventsourcing import Selector, get_metadata, set_metadata
 from eventsourcing.pydantic import CommandSlice
 from fastapi import Depends, FastAPI, Header, Request, status
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse
 from pydantic.json_schema import SkipJsonSchema  # noqa: TC002
 from starlette.datastructures import Headers, MutableHeaders
 
-from snake_case({ProjectName}).shared.api import ApiModel
 from snake_case({ProjectName}).shared.metadata import PRINCIPAL_ID_KEY
+from snake_case({ProjectName}).shared.problem import ProblemError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Sequence
@@ -64,7 +64,6 @@ if TYPE_CHECKING:
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 # The metadata key that tells a slice which key recorded an event.
 IDEMPOTENCY_TAG_KEY = "idempotency_tag"
-IDEMPOTENCY_DOCS_URL = "/docs"
 MAX_DELIVERY_ID_LENGTH = 255
 
 # A version 4 or 7 UUID of the RFC 9562 variant, quoted as a Structured Field
@@ -78,23 +77,10 @@ _KEY_PATTERN = re.compile(
 _REQUIRED = "x-required"
 
 
-class Problem(ApiModel):
-    """The body of a problem+json response."""
-
-    type: str
-    title: str
-    status: int
-    detail: str
-    instance: str
-
-
-class IdempotencyError(Exception):
+class IdempotencyError(ProblemError):
     """A request refused over its idempotency key or delivery id."""
 
     status_code: ClassVar[int] = status.HTTP_400_BAD_REQUEST
-    problem_type: ClassVar[str]
-    title: ClassVar[str]
-    detail: ClassVar[str]
 
 
 class MissingIdempotencyKeyError(IdempotencyError):
@@ -268,25 +254,6 @@ class IdempotencyMiddleware:
             raise
 
 
-async def _answer_problem(request: Request, exc: Exception) -> JSONResponse:
-    """Answer an `IdempotencyError` as problem+json linking the documentation."""
-    assert isinstance(exc, IdempotencyError)  # noqa: S101
-    problem = Problem(
-        type=exc.problem_type,
-        title=exc.title,
-        status=exc.status_code,
-        detail=exc.detail,
-        instance=request.url.path,
-    )
-    link = f'<{IDEMPOTENCY_DOCS_URL}>; rel="describedby"; type="text/html"'
-    return JSONResponse(
-        problem.model_dump(),
-        status_code=exc.status_code,
-        headers={"Link": link},
-        media_type="application/problem+json",
-    )
-
-
 def _declare_headers(spec: dict[str, Any]) -> None:
     """Mark the key headers required, and declare the echo on every response."""
     echo = {
@@ -306,9 +273,8 @@ def _declare_headers(spec: dict[str, Any]) -> None:
 
 
 def install_idempotency(app: FastAPI) -> None:
-    """Wire the echo, the problem responses and the spec into the application."""
+    """Wire the echo and the spec into the application."""
     app.add_middleware(IdempotencyMiddleware)
-    app.add_exception_handler(IdempotencyError, _answer_problem)
     build_spec = app.openapi
 
     def openapi() -> dict[str, Any]:
@@ -325,19 +291,22 @@ def install_idempotency(app: FastAPI) -> None:
 
 `command.py` declares and answers commands with this module's names
 (`.build-kit/CLAUDE.md` → *First-time project setup*), and `shared/__init__.py` re-exports
-its public names. In `main.py`, one call registers the echo middleware and the problem
-handler and completes the OpenAPI spec. None of this is a per-slice edit.
+its public names. The errors here are `ProblemError`s from `problem.py`, written at the same
+setup. In `main.py`, `install_problems()` registers the one handler that answers them, and
+`install_idempotency()` adds the echo middleware and completes the OpenAPI spec. None of this
+is a per-slice edit.
 
 ### `src/snake_case({ProjectName})/main.py`
 
 ```python
-from snake_case({ProjectName}).shared import install_idempotency
+from snake_case({ProjectName}).shared import install_idempotency, install_problems
 
 
 def create_app() -> FastAPI:
     configure_telemetry()
     app = FastAPI(lifespan=lifespan)
     instrument_app(app)
+    install_problems(app)
     install_idempotency(app)
     app.add_middleware(MetadataMiddleware)
     ...                                       # the existing `include_router` lines
@@ -601,6 +570,7 @@ from snake_case({ProjectName}).shared import (
     COMMAND_RESPONSES,
     IDEMPOTENCY_KEY_HEADER,
     POSITION_HEADER,
+    WEBHOOK_RESPONSES,
     ApiModel,
     IdempotencyKey,
     IdempotencyKeyReused,
@@ -608,6 +578,7 @@ from snake_case({ProjectName}).shared import (
     {ProjectName}App,
     command_response,
     install_idempotency,
+    install_problems,
     webhook_key,
 )
 
@@ -682,13 +653,18 @@ def store() -> Iterator[{ProjectName}App]:
 def probe(store: {ProjectName}App) -> Iterator[TestClient]:
     """Serve a command route, a webhook route and a broken one."""
     app = FastAPI()
+    install_problems(app)
     install_idempotency(app)
 
-    def run(name: str, key: UUID) -> Response:
+    def run(
+        name: str,
+        key: UUID,
+        status_code: int = status.HTTP_201_CREATED,
+    ) -> Response:
         slice_ = _Register(uuid4(), name, key)
         recorded = store.do(slice_)
         body = _Response(thing_id=slice_.thing_id)
-        return command_response(recorded, slice_, body)
+        return command_response(recorded, slice_, body, status_code=status_code)
 
     @app.post(
         "/things/register",
@@ -699,12 +675,17 @@ def probe(store: {ProjectName}App) -> Iterator[TestClient]:
     async def register(body: _Request, key: IdempotencyKey) -> Response:
         return run(body.name, key)
 
-    @app.post("/webhooks/thing-registered", status_code=status.HTTP_201_CREATED)
+    @app.post(
+        "/webhooks/thing-registered",
+        status_code=status.HTTP_202_ACCEPTED,
+        response_model=_Response,
+        responses=WEBHOOK_RESPONSES,
+    )
     async def registered(
         body: _Request,
         key: Annotated[UUID, Depends(webhook_key("webhook-id"))],
     ) -> Response:
-        return run(body.name, key)
+        return run(body.name, key, status.HTTP_202_ACCEPTED)
 
     @app.post("/things/break")
     async def break_(_key: IdempotencyKey) -> None:
@@ -804,7 +785,8 @@ def test_a_redelivered_webhook_replays(
     first = probe.post(path, json={"name": "lamp"}, headers=headers)
     again = probe.post(path, json={"name": "lamp"}, headers=headers)
 
-    assert (first.status_code, again.status_code) == (201, 201)
+    assert (first.status_code, again.status_code) == (202, 202)
+    assert again.headers[POSITION_HEADER] == first.headers[POSITION_HEADER]
     assert again.json() == first.json()
     assert IDEMPOTENCY_KEY_HEADER not in again.headers
     (recorded,) = store.events.read()
@@ -818,7 +800,7 @@ def test_a_redelivered_webhook_replays(
     [
         ({}, 400),
         ({"webhook-id": ""}, 400),
-        ({"webhook-id": "x" * 255}, 201),
+        ({"webhook-id": "x" * 255}, 202),
         ({"webhook-id": "x" * 256}, 400),
     ],
 )
