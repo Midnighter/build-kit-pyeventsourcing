@@ -4,18 +4,20 @@ Steps 3–7 for the **on-demand** approach: the projection is rebuilt from the
 event store on every query. Read this only after Step 1 of `SKILL.md` selected
 this approach.
 
-The projection is expressed as an `eventsourcing.pydantic.Slice` subclass whose
-`execute()` is a no-op — the slice exists purely so its `consistency_boundary()`
-selector drives the replay. The route constructs the view and hands it to **the
-project's one central application**, `{ProjectName}App` in `src/snake_case({ProjectName})/shared/application.py`,
-which replays it and returns it. A slice never defines an application of its own —
-see **Key patterns**.
+The projection is expressed as an `eventsourcing.pydantic.QuerySlice` subclass.
+Its `consistency_boundary()` selects the events to replay, and its `@event`
+handlers fold them into attributes. It has no `execute()`: the library defines
+none for queries, which record nothing. The route constructs the view and hands
+it to **the project's one central application**, `{ProjectName}App` in
+`src/snake_case({ProjectName})/shared/application.py`, which advances it and
+returns it. A slice never defines an application of its own — see **Key
+patterns**.
 
 ```text
 Request
     │
     ▼
-{ProjectName}App.do({SliceName}View(...))  # replays matching events and evolves them as view slice attributes
+{ProjectName}App.do({SliceName}View(...))  # replays matching events into the view's attributes
     │
     ▼
 Response model
@@ -31,18 +33,19 @@ Pick the consistency boundary tags first — see *Consistency boundary tags* in
 `SKILL.md`. For a single-entity read model, `tags=[]` is almost never right.
 
 ```python
-from eventsourcing.domain import event
-from eventsourcing.pydantic import Selector, Slice
+from uuid import UUID  # noqa: TC003
+
+from eventsourcing import Selector, event
+from eventsourcing.pydantic import QuerySlice
 
 from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
 
 
-class {SliceName}View(Slice):
-    """DCB read-model slice that projects {SliceName} state for a single entity."""
+class {SliceName}View(QuerySlice):
+    """DCB query slice that projects {SliceName} state for a single entity."""
 
-    def __init__(self, entity_id: str) -> None:
-        # Query arguments live on self — `execute()` takes no args because
-        # `{ProjectName}App.do(slice_instance)` calls `.execute()` with no arguments.
+    def __init__(self, entity_id: UUID) -> None:
+        # Query arguments live on self, beside the state the handlers build.
         self._entity_id = entity_id
         self.found = False
         self.first_field = ""
@@ -52,12 +55,11 @@ class {SliceName}View(Slice):
         # Consistency boundary keyed by the entity this view reads.
         return [f"{{entity_kind}}:{self._entity_id}"]
 
-    def consistency_boundary(self) -> Selector:
-        """Return the selector that defines this view's consistency boundary."""
-        # Selector.types is a **Sequence**, not a set. Use a list literal.
+    def consistency_boundary(self) -> list[Selector]:
+        """Select the events this view replays."""
         # tags MUST be a subset of the tags used at `trigger_event` in the
         # emitting slice — see `_tags()`.
-        return Selector(types=[{EventName}], tags=self._tags())
+        return [Selector(types=[{EventName}], tags=self._tags())]
 
     @event({EventName})
     def _(self, first_field: str, second_field: int) -> None:
@@ -65,16 +67,13 @@ class {SliceName}View(Slice):
         self.found = True
         self.first_field = first_field
         self.second_field = second_field
-
-    def execute(self) -> None:
-        """Read-only view: no command to run, no event to emit."""
-        # Intentionally empty. The replay driven by `consistency_boundary()`
-        # populates the attributes above before `do()` returns.
 ```
 
 Notes on the template:
 
-- **`projection.py` contains the view `Slice` and nothing else.** Do not add a `DcbApplication` subclass here or anywhere in the slice package — the project has exactly one application (Step 4).
+- **`projection.py` contains the query slice and nothing else.** Do not add a `DcbApplication` subclass here or anywhere in the slice package — the project has exactly one application (Step 4).
+- **A query slice has no `execute()`.** `consistency_boundary()` and the `@event` handlers are the whole of it, and `trigger_event()` on one raises `ProgrammingError`.
+- **Import at runtime every type a handler annotates**, such as `UUID`. The library reads the handler's signature, so an import under `TYPE_CHECKING` raises `NameError` at the first replayed event; silence `TC003` on that line instead.
 
 ### Read-model complexity guide
 
@@ -83,7 +82,7 @@ Notes on the template:
 | Single-entity presence check | `self.found = False` plus the fields to expose |
 | Append-only list per entity (e.g. tricks per dog) | `self.items: list[str] = []` |
 | Count / aggregate per entity | `self.count = 0` |
-| Multi-entity collection view (rare) | `self.entries: dict[str, EntryState] = {}` — and re-scope tags |
+| Multi-entity collection view (rare) | `self.entries: dict[UUID, EntryState] = {}` — and re-scope tags |
 
 For the common per-entity case, tag scoping does the heavy lifting: the replayed
 events are already filtered to that entity, so a handful of plain attributes on
@@ -97,11 +96,13 @@ File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_c
 
 ```python
 from typing import Annotated
+from uuid import UUID  # noqa: TC003
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 
-from snake_case({ProjectName}).shared import require_dog_owner_self  # the slice's actor rule
-from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (
+    {SliceName}View,
+)
 from snake_case({ProjectName}).shared import (
     NOT_FOUND_RESPONSE,
     VIEW_RESPONSES,
@@ -110,6 +111,7 @@ from snake_case({ProjectName}).shared import (
     {ProjectName}App,
     get_application,
     is_behind,
+    require_dog_owner_self,  # the slice's actor rule
     too_early,
     view_headers,
 )
@@ -120,7 +122,7 @@ router = APIRouter(tags=["dogs"])  # the entity, pluralised — see SKILL.md ste
 class {SliceName}Response(ApiModel):
     """Response body for the {SliceName} query."""
 
-    dog_id: str
+    dog_id: UUID
     first_field: str
     second_field: int
 
@@ -139,7 +141,7 @@ class {SliceName}Response(ApiModel):
     responses={**VIEW_RESPONSES, status.HTTP_404_NOT_FOUND: NOT_FOUND_RESPONSE},
 )
 async def snake_case({SliceName})(
-    dog_id: Annotated[str, Path(alias="dogId")],
+    dog_id: Annotated[UUID, Path(alias="dogId")],
     response: Response,
     app: Annotated[{ProjectName}App, Depends(get_application)],
     position_at_least: PositionAtLeast = None,
@@ -167,13 +169,14 @@ async def snake_case({SliceName})(
 Notes on the template:
 
 - **A slice must never define its own application, nor its own dependency factory.** `get_application` is the single dependency; it reads the process-wide `{ProjectName}App` off `request.state` (Step 7 and `.build-kit/CLAUDE.md`).
-- **`do()` takes an instance and returns it**, having replayed the events matching `consistency_boundary()` through the `@event` handlers and then called `execute()` (a no-op here). It mutates the perspective in place *and* returns it, so `view = app.do(...)` is the documented contract.
-- **`last_known_position` needs no code in `projection.py`.** It is inherited machinery: `Perspective.__new__` initialises it to `None` and `repository.advance()` — called by `do()` for any slice with `@event` handlers — assigns it the replay's head position. `projection.py` stays "the view `Slice` and nothing else"; the route just reads the attribute.
+- **`do()` takes a query slice and always returns it**, after advancing it over the events its `consistency_boundary()` selects, whether or not it has `@event` handlers. An instance runs once, so the route builds one per request. A view calls `app.do()` directly; `run_command()` is for commands.
+- **`last_known_position` needs no code in `projection.py`.** It is inherited: it starts as `None`, and `repository.advance()`, called by `do()`, sets it to the replay's head position. It stays `None` on an empty store, and `view_headers()` then omits `X-Sequence-Position`.
 - **The `is_behind` check here always passes, and it stays anyway.** `advance()` sets `last_known_position` to the *store head* rather than the boundary's last event, so an on-demand view is caught up by construction. Keeping the check means a client can poll any view the same way without knowing which kind it is — see `SKILL.md` → *The position contract*.
 - **The 425 comes before the 404.** A caller polling for the entity it just created would otherwise be told the entity does not exist and stop.
 - **All three responses carry the position.** The injected `response: Response` covers the 200 only — its headers are discarded when the handler raises or returns a `Response` of its own, which is why the 404 passes `headers=` to `HTTPException` and `too_early()` builds its own. `view_headers()` also emits `Cache-Control: no-store`; that is required, not tidiness (`.build-kit/CLAUDE.md` → *View positions*).
-- **`response_model=` must stay explicit on the decorator.** The return annotation is a union with `Response`, which FastAPI cannot derive a schema from, so the success schema has to be declared — the same reason command routes declare it. The view class is a `Slice`, not a `BaseModel`: map its attributes onto a Pydantic response model explicitly.
+- **`response_model=` must stay explicit on the decorator.** The return annotation is a union with `Response`, which FastAPI cannot derive a schema from, so the success schema has to be declared — the same reason command routes declare it. The view class is a `QuerySlice`, not a `BaseModel`: map its attributes onto a Pydantic response model explicitly.
 - **The router carries no `prefix`; the full path goes on the decorator.** One greppable path string per slice and no path parameter hidden in a prefix. The slice name lives on in `operation_id=`, which is what links the endpoint back to the slice in the generated spec; `tags=` groups the endpoint by entity instead, and is deliberately shared with other slices.
+- **An id this backend minted is typed `UUID`**, on the path parameter, the view and the response model, so a malformed one answers 422 before the view runs. An id an external system chose, which a webhook records as it came, stays `str`.
 - **The path parameter takes the entity's own name** as `slice.json` writes it (`dogId`), not a generic `entityId`; the handler argument stays `dog_id` through `Path(alias="dogId")`, and the `require_*` dependency declares the same alias. The internal `{SliceName}View(entity_id=…)` keyword is unaffected — that is the projection's own interface, not the public one.
 - **The response body is camelCase on the wire.** `{SliceName}Response` subclasses `ApiModel`, so `dog_id` and `first_field` are sent as `dogId` and `firstField` (`.build-kit/CLAUDE.md` → *API names*).
 - **Regenerate the spec once the route is wired in** (Step 7; `.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*), then stage `docs/openapi.json` with the rest of the slice.
@@ -183,8 +186,11 @@ The FastAPI/Pydantic house rules this template follows (`Annotated[…, Depends(
 ### Collection endpoints
 
 If the view exposes a list (e.g. "all licences for an organisation"), keep the
-same pattern but change the slice's `_tags()` to the parent entity, project into
-a `list[…]` on `self`, and return `list[{SliceName}Response]`.
+same pattern but change the view's `_tags()` to the parent entity (`[]` for a
+truly global list, justified in the docstring). Project into a collection on
+`self`, such as a `dict` keyed by each entry's id. A handler receives only the
+event's fields, never its tags, so that id has to be one of them. The route
+returns `list[{SliceName}Response]`, and declares the same in `response_model=`.
 
 **Drop the 404 entirely when you do.** A collection view has no absence case: an
 empty collection at 200 is the complete, correct answer to "what is in here?",
@@ -208,19 +214,23 @@ single parent goes to the root and takes query parameters
 File: `tests/acceptance/snake_case({Context})/snake_case({SliceName})/test_snake_case({SliceName}).py`
 
 Slice-level tests drive the view directly through
-`eventsourcing.dcb.gwt.given(...).when(...)` and assert on the view's projected
-attributes.
+`eventsourcing.testing.slices.given(...).when(...).then()` and assert on the
+returned view's attributes.
 
 ```python
-from eventsourcing.dcb.gwt import given
-from eventsourcing.domain import TaggedEvent
+from uuid import uuid4
+
+from eventsourcing import Tagged
+from eventsourcing.testing.slices import given
 
 from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (
+    {SliceName}View,
+)
 
-# Reuse the same values for the entity id: the tag on `given()` events must
-# fall inside the view's consistency boundary or `when()` will not see them.
-_ENTITY_ID = "value"
+# The given events and the view share one id: an event outside the view's
+# consistency boundary makes `when()` raise.
+_ENTITY_ID = uuid4()
 _TAGS = [f"{{entity_kind}}:{_ENTITY_ID}"]
 
 
@@ -230,12 +240,13 @@ def _view() -> {SliceName}View:
 
 def test_snake_case({SliceName})_projects_snake_case({EventName})() -> None:
     """Happy path: replaying {EventName} populates the view's fields."""
-    prior = TaggedEvent(
+    prior = Tagged(
         decision={EventName}(first_field="a", second_field=1),
         tags=_TAGS,
     )
-    view = _view()
-    given(prior).when(view)
+
+    view = given(prior).when(_view()).then()
+
     assert view.found is True
     assert view.first_field == "a"
     assert view.second_field == 1
@@ -243,15 +254,18 @@ def test_snake_case({SliceName})_projects_snake_case({EventName})() -> None:
 
 def test_snake_case({SliceName})_reports_not_found_when_no_events() -> None:
     """When no events have been emitted, the view reports the entity as absent."""
-    view = _view()
-    given().when(view)
+    view = given().when(_view()).then()
+
     assert view.found is False
 ```
 
 ### GWT API notes
 
-- **Stop at `when()`.** `.then(*TaggedEvent)` compares *emitted* events, which a read-only view has none of — assert on the view's projected attributes instead.
-- Cross-entity isolation can't be tested here (`.build-kit/CLAUDE.md` explains why GWT rejects out-of-boundary histories). Prove it in the **integration suite**: query two entities and assert each returns its own state.
+- **End with `.then()`.** GWT is lazy: `when()` only checks the boundary, and `then()` runs the view and returns it. A test that stops at `when()` has replayed nothing, so an absence assertion passes whatever the view does.
+- **`then()` takes no arguments for a view**, which records no events. Assert on the returned view's attributes.
+- **An instance runs once**, so build a new one for each specification.
+- **GWT leaves `last_known_position` at `None`.** Test the position in the integration suite.
+- Cross-entity isolation can't be tested here (`.build-kit/CLAUDE.md` explains why GWT rejects out-of-boundary histories). Prove it in the **integration suite**.
 
 ---
 
@@ -264,106 +278,172 @@ right status codes and bodies. They belong in `tests/integration/` — a separat
 test env from acceptance tests. **Send and assert camelCase keys**, as a client
 would.
 
-**Use the shared `client` fixture from `tests/integration/conftest.py`** — do not
-build a local `FastAPI()` and do not register any `dependency_overrides`. That
-fixture wraps the real `create_app()` in a `with TestClient(...)` block, so each
+**Use the shared `client` and `dcb_app` fixtures from `tests/integration/conftest.py`** — do not
+build a local `FastAPI()` and do not register any `dependency_overrides`. `client`
+wraps the real `create_app()` in a `with TestClient(...)` block, so each
 test runs the lifespan and gets its own freshly-constructed `{ProjectName}App` over its
 own in-memory store. Testing the real app is also the second line of defence
 against two slices claiming the same path — the first being the spec you grepped
 in *Addressing the view*.
 
-```python
-from fastapi.testclient import TestClient
-
-
-def test_snake_case({SliceName})_missing_entity_returns_404(client: TestClient) -> None:
-    """Querying an entity with no events returns HTTP 404."""
-    response = client.get("/dogs/does-not-exist/profile")
-    assert response.status_code == 404
-```
-
-The URL is the worked example again — use the path you chose in *Addressing the view*.
-
 ### Arranging the events the view reads
 
 To exercise the happy path you need events in the store. **Seed them as raw
-`TaggedEvent`s** — never by driving the emitting state-change slice:
+`Tagged` events** with `dcb_app.events.append([...])` — never by driving the
+emitting state-change slice. `dcb_app` is the application the routes use, from
+the shared fixture beside `client`.
 
 ```python
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+import pytest
+from eventsourcing import Tagged
+
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).shared import POSITION_AT_LEAST_HEADER, POSITION_HEADER
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
+
+    from snake_case({ProjectName}).shared import {ProjectName}App
+
+
 @pytest.fixture
-def prior_thing(dcb_app: {ProjectName}App, entity_id: str, tags: list[str]) -> {EventName}:
+def entity_id() -> UUID:
+    """Provide the id of the entity under test."""
+    return uuid4()
+
+
+@pytest.fixture
+def path(entity_id: UUID) -> str:
+    """Provide the view's address for that entity."""
+    return f"/dogs/{entity_id}/profile"
+
+
+@pytest.fixture
+def prior_thing(dcb_app: {ProjectName}App, entity_id: UUID) -> {EventName}:
     """Seed the fact this view projects."""
     decision = {EventName}(first_field="a", second_field=1)
-    dcb_app.events.append(events=[TaggedEvent(decision=decision, tags=tags)])
+    tags = [f"{{entity_kind}}:{entity_id}"]
+    dcb_app.events.append([Tagged(decision=decision, tags=tags)])
     return decision
 
 
+def test_snake_case({SliceName})_missing_entity_returns_404(
+    client: TestClient,
+    path: str,
+) -> None:
+    """Over an empty store there is no entity, and no position to report."""
+    response = client.get(path)
+
+    assert response.status_code == 404
+    assert POSITION_HEADER not in response.headers
+
+
 def test_snake_case({SliceName})_returns_projected_state(
-    client: TestClient, prior_thing: {EventName}, entity_id: str,
+    client: TestClient,
+    path: str,
+    entity_id: UUID,
+    prior_thing: {EventName},
 ) -> None:
     """The response carries the projected state under its camelCase names."""
-    response = client.get(f"/dogs/{entity_id}/profile")
+    response = client.get(path)
+
     assert response.status_code == 200
     assert response.json() == {
-        "dogId": entity_id,
+        "dogId": str(entity_id),
         "firstField": prior_thing.first_field,
         "secondField": prior_thing.second_field,
     }
+
+
+@pytest.mark.usefixtures("prior_thing")
+def test_snake_case({SliceName})_does_not_show_another_entity(
+    client: TestClient,
+    dcb_app: {ProjectName}App,
+) -> None:
+    """Another entity's events stay out, and the 404 reports the position."""
+    response = client.get(f"/dogs/{uuid4()}/profile")
+
+    assert response.status_code == 404
+    assert response.headers[POSITION_HEADER] == str(dcb_app.recorder.head())
+
+
+def test_snake_case({SliceName})_malformed_id_answers_422(client: TestClient) -> None:
+    """The id is a UUID."""
+    response = client.get("/dogs/not-a-uuid/profile")
+
+    assert response.status_code == 422
 ```
+
+The URL, the fields and the id are the worked example again — use what you chose in *Addressing the view*.
 
 The rules:
 
 - **Each seeded fact is its own `@pytest.fixture`, declared in the test's signature** — never a helper called from the test body. Fixtures compose (a richer history depends on a simpler one), so a test names only the deepest fact it needs. This also makes ordering structural: pytest resolves the graph before the body runs, so seeding cannot accidentally happen after the request under test.
-- **Ids get fixtures too**, so the arrangement and the URL share one value. Put the shared ones (`dcb_app`, ids, `tags`) in `tests/integration/conftest.py` and keep slice-specific histories in the slice's own test module.
+- **Ids get fixtures too**, so the arrangement and the URL share one value. Slice-specific ids and histories live in the slice's own test module; the shared `conftest.py` holds only what every slice uses.
 - **Return the seeded `Decision`** so the test can assert the response against exactly what it arranged.
 - **Raw events, not another slice.** A test for this view should not have to satisfy the emitting slice's validation rules, nor break when they change — and raw events let a test construct histories a slice would legitimately refuse to produce.
-- **Pass `events=` only** — supplying `cb`/`after` re-introduces an append condition. Omitting both is the unconditional write a seed wants.
+- **Pass the events alone** — supplying `cb`/`after` re-introduces an append condition. Omitting both is the unconditional write a seed wants.
 - **Tags must satisfy Selector tags ⊆ trigger tags.** Seeding under the wrong tag is silently invisible rather than an error.
 
-`dcb_app` is the same application the routes use, reached via
-`client.app_state["dcb_app"]` — **not** `client.app.state`, which is a different
-object that never receives lifespan state.
-
-Cross-entity isolation ("another entity's events do not leak into this one's
-view") belongs here too, since acceptance-level GWT refuses histories outside the
-boundary.
-
-### The position contract needs two tests of its own
+### The position contract needs tests of its own
 
 The route reports where it is and honours a caller's precondition (`SKILL.md` → *The
-position contract*). Both halves are invisible when broken — a route that forgets the
-header still answers a perfectly good 200 — so pin them, using the same seeding fixtures:
+position contract*). All of it is invisible when broken — a route that forgets the
+header still answers a perfectly good 200 — so pin it, in the same module:
 
 ```python
+@pytest.mark.usefixtures("prior_thing")
 def test_snake_case({SliceName})_reports_its_position(
-    client: TestClient, prior_thing: {EventName}, entity_id: str,
+    client: TestClient,
+    dcb_app: {ProjectName}App,
+    path: str,
 ) -> None:
     """A successful query reports the position the view reflects."""
-    response = client.get(f"/dogs/{entity_id}/profile")
+    response = client.get(path)
+
     assert response.status_code == 200
-    assert int(response.headers["X-Current-Position"]) >= 1
+    assert response.headers[POSITION_HEADER] == str(dcb_app.recorder.head())
 
 
+@pytest.mark.usefixtures("prior_thing")
 def test_snake_case({SliceName})_reports_too_early_when_behind(
-    client: TestClient, prior_thing: {EventName}, entity_id: str,
+    client: TestClient,
+    dcb_app: {ProjectName}App,
+    path: str,
 ) -> None:
     """A precondition the view cannot meet is answered with 425, not with stale data."""
-    response = client.get(
-        f"/dogs/{entity_id}/profile",
-        headers={"X-Position-AtLeast": "1000000"},
-    )
+    response = client.get(path, headers={POSITION_AT_LEAST_HEADER: "1000000"})
+
     assert response.status_code == 425
     assert response.content == b""
+    assert response.headers[POSITION_HEADER] == str(dcb_app.recorder.head())
+
+
+def test_snake_case({SliceName})_checks_the_precondition_before_the_404(
+    client: TestClient,
+    path: str,
+) -> None:
+    """A caller waiting for an entity is told to come back, not that it is absent."""
+    response = client.get(path, headers={POSITION_AT_LEAST_HEADER: "1000000"})
+
+    assert response.status_code == 425
 ```
 
-- **The 425 test is deterministic because the position is unreachable**, not because it
+- **`POSITION_HEADER` is `X-Sequence-Position`, and `POSITION_AT_LEAST_HEADER` is `X-Sequence-Position-AtLeast`.**
+- **The 425 tests are deterministic because the position is unreachable**, not because they
   raced the store into a lag window. An on-demand view is caught up by construction, so
   there is no real lag to catch — any position the store could actually reach would pass
   the check and return 200.
-- **Seed at least one event first.** Against an empty store `last_known_position` is
-  `None`, the header is absent, and the first test would fail for the wrong reason.
-- **Assert `>= 1`, never a literal.** The position is the store head, so it counts every
-  event the fixtures seeded, not only the ones this view projects.
+- **Seed at least one event before asserting the header.** Against an empty store
+  `last_known_position` is `None` and the header is absent.
+- **Compare with the store's head, never a literal.** The position counts every event the
+  fixtures seeded, not only the ones this view projects.
+
+A **collection** view has no 404. The tests above that expect one expect 200 with an
+empty list instead.
 
 ### A guarded view needs two more tests
 
@@ -395,10 +475,12 @@ def create_app() -> FastAPI:
     app.include_router(snake_case({SliceName})_router)
 ```
 
-Those two lines are the only per-slice change to `main.py` — the `lifespan` is
-**not** touched, and `src/snake_case({ProjectName})/shared/application.py` is never edited at all.
+Those two lines are the only per-slice change to `main.py`. An on-demand view has
+no processor, so neither the `lifespan` nor `worker.py` is touched, and
+`src/snake_case({ProjectName})/shared/application.py` is never edited at all.
 
-**Append the line to the end of the block; do not reorder the existing ones.**
+**Append the line to the end of the block, ahead of the health router if there is
+one, which stays last; do not reorder the existing ones.**
 Starlette serves the first route whose pattern fully matches, so a path parameter
 registered ahead of a literal it can match silently swallows that literal's requests
 and answers them from the wrong handler — no startup error, no log line. Appending
@@ -419,7 +501,7 @@ was already using.
 One benign exception: adding the **first** parameter to a previously
 parameter-less operation makes FastAPI emit a `422` response for it that was
 not there before. A view route picks up its first parameter from
-`X-Position-AtLeast` alone, so a collection view with no path or query
+`X-Sequence-Position-AtLeast` alone, so a collection view with no path or query
 parameters gains a 422 the moment it adopts the position contract. That is
 generated, correct, and not a collision — do not try to suppress it.
 
@@ -427,7 +509,7 @@ generated, correct, and not a collision — do not try to suppress it.
 
 ## Key patterns
 
-- **Projection state lives on `self`.** `__init__` sets defaults; `@event` handlers mutate them; `execute()` is a no-op; the route reads them and maps to a response model.
+- **Projection state lives on `self`.** `__init__` sets defaults; `@event` handlers mutate them; the route reads them after `do()` and maps them to a response model.
 - **Tags scope the boundary; attributes answer the query.** `Selector.tags` narrows the replay to the affected entity; the fields on `self` then reflect that entity's projected state. Never rely on state alone with `tags=[]` unless the read model is genuinely system-wide.
 - **One application for the whole process.** Slices never subclass `DcbApplication`. Each `DcbApplication()` instance gets its *own* in-memory store, so a per-slice application would replay an event store no writer ever writes to — the view would always report the entity absent.
 - **The application's lifetime belongs to the FastAPI lifespan.** `DcbApplication` is a context manager; hold it with `with`, never `lru_cache`, which has no teardown hook and so would skip `close()` (and, under Postgres, the connection-pool teardown).
@@ -443,6 +525,7 @@ docs/
 src/snake_case({ProjectName})/
     main.py                                               # EDITED, not created — one import + one include_router line
 src/snake_case({ProjectName})/shared/
+    __init__.py                                           # SHARED RUNTIME — the only import path for slices
     api.py                                                # SHARED RUNTIME — verified in Step 0; ApiModel, the base of the response model
     metadata.py                                           # SHARED RUNTIME — verified in Step 0; this slice type adds nothing to it
     telemetry.py                                          # SHARED RUNTIME — verified in Step 0; this slice type adds nothing to it
@@ -454,10 +537,10 @@ src/snake_case({ProjectName})/context/snake_case({Context})/slice/
     __init__.py                                           # created by the context's first slice: header + one-line docstring
 src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py                                           # package marker
-    projection.py                                         # View Slice ONLY — no application class
+    projection.py                                         # query slice ONLY — no application class
     routes.py                                             # FastAPI router with GET endpoint
 tests/acceptance/snake_case({Context})/snake_case({SliceName})/
-    test_snake_case({SliceName}).py                       # slice-level GWT tests (eventsourcing.dcb.gwt)
+    test_snake_case({SliceName}).py                       # slice-level GWT tests (eventsourcing.testing.slices)
 tests/integration/snake_case({Context})/
     test_snake_case({SliceName}).py                       # API-level tests (fastapi.testclient.TestClient)
 ```

@@ -40,33 +40,37 @@ A slice is built *on* the shared runtime; it never carries a copy of it. Before 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
+| `context/__init__.py` | ditto — the import contracts name `context`, so it exists before the first context does |
+| `shared/__init__.py` | ditto — the one import path for everything in `shared/` |
 | `shared/api.py` | ditto — every response model subclasses its `ApiModel` |
-| `shared/command.py` | ditto — a view slice stays on plain `Slice`, but `do()` imports it |
+| `shared/problem.py` | ditto — `shared/__init__.py` re-exports it, so nothing in `shared` imports without it |
+| `shared/idempotency.py` | ditto — the module and its tests are in `.build-kit/references/idempotency.md`; a view uses nothing from it, but `shared/__init__.py` re-exports it |
+| `shared/command.py` | ditto — a view uses nothing from it, but `shared/__init__.py` re-exports it |
 | `shared/metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md` |
 | `shared/telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
 | `shared/application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
-| `shared/view.py` | ditto — the position headers and helpers every view route below imports; **its absence is invisible**, since a route that never reports a position still answers 200 |
+| `shared/view.py` | ditto — the position headers and helpers every view route imports |
+| `shared/supervisor.py` | ditto — the module and its tests are in `.build-kit/references/supervisor.md` |
 | `tests/unit/test_view.py` | ditto — pins `is_behind` and `view_headers`, whose `None` branches are otherwise untested |
-| `main.py` | ditto — including `configure_telemetry()`, `instrument_app()`, `instrument_recorder()` and `add_middleware(MetadataMiddleware)` |
-| `projection.py` | `.build-kit/CLAUDE.md` → *Projection runners*; needed by the **materialized** approach only |
-| `tests/unit/test_projection.py` | ditto — the upgrade tripwire that pairs with `projection.py`; **its absence is invisible**, since a suite passes just as green without it |
-| `health.py` | `.build-kit/CLAUDE.md` → *Supervising projections*; holds the `/livez` and `/readyz` routes, required once a supervisor exists — the **materialized** approach registers one |
+| `main.py` | ditto — including `configure_telemetry()`, `instrument_app()`, `instrument_recorder()`, `install_problems()`, `install_idempotency()` and `add_middleware(MetadataMiddleware)` |
+| `worker.py` | ditto — compose runs it and the import contracts name it |
+| `health.py` | `.build-kit/CLAUDE.md` → *Supervising projections*; holds the `/livez` and `/readyz` routes, which the first slice that registers a processor adds — the **materialized** approach registers one, the on-demand approach never does |
 | `shared/auth.py` | `.build-kit/CLAUDE.md` → *Authentication and authorisation*; needed once this slice's screen names an actor — **its absence is invisible**, since an unguarded view answers 200 to anyone |
 
-A missing module is an incomplete setup, not an opt-out — in particular, **do not skip a slice's instrumentation because `telemetry.py` is absent.** Create what is missing, run the test suites, and commit it on its own as a `chore:` **before** starting the slice: a shared-runtime module folded into a `feat:` commit is unreviewable and reads as slice-specific when it is not.
+A missing module is an incomplete setup, not an opt-out — in particular, **do not skip a slice's instrumentation because `telemetry.py` is absent.** Create what is missing, run the test suites, and commit it on its own as a `chore:` **before** starting the slice: a slice commit may not touch `shared/`, and a shared-runtime module folded into a `feat:` commit is unreviewable.
 
-If everything is present, change nothing. Import from these modules and move on.
+If everything is present, change nothing. Import from `snake_case({ProjectName}).shared`, never from a module inside it, and move on.
 
 ---
 
 ## Step 1 — Read the slice.json
 
 From the slice definition, extract:
-- **sliceName** — the projection name (becomes the `Slice` subclass name and the query method name)
+- **sliceName** — the projection name (becomes the view class name and the route handler name)
 - **context** — the bounded context (used to find `src/snake_case({ProjectName})/context/snake_case({Context})/events.py`)
 - **events[]** — events this projection consumes
 - **readModel / fields** — the shape of the entries this projection exposes
-- **specifications[]** — test scenarios. If empty, still write at least one happy-path test (entity exists, projection returns expected fields) and one negative test (entity does not exist → 404).
+- **specifications[]** — test scenarios. If empty, still write at least one happy-path test (entity exists, projection returns expected fields) and one for the absent case (a single-entity view answers 404, a collection view an empty 200).
 - **approach** — on-demand or materialized, per the rule above.
 
 > **Slice documentation**: the slice's own `description` (slice.json, top level — markdown with the general rules and information about the slice) states what the slice covers and which rules apply. Read it before building; its rules, defaults and constraints are requirements like the specifications (never override them, never invent beyond them), and an `## Implementation Guidelines` section in it is to be followed. Absent when the slice has none.
@@ -159,7 +163,7 @@ If the view depends on an event type that isn't in `events.py` yet, add it. Neve
 
 This applies to **both** approaches — decide it before writing the projection.
 
-In DCB, `Selector.tags` scopes the replay: the app only rebuilds view state from events whose tags **intersect** the selector's tags. Empty `tags=[]` means "every event of this type, everywhere" — for a single-entity read model that is almost never what you want.
+In DCB, `Selector.tags` scopes the replay: the app only rebuilds view state from events that carry **all** of the selector's tags. Empty `tags=[]` means "every event of this type, everywhere" — for a single-entity read model that is almost never what you want.
 
 Pick the tag values from the query arguments — never invent them, never derive them from wall-clock or generated data:
 
@@ -181,10 +185,10 @@ Applies to the GET route in both approaches:
 
 | Exception | HTTP status |
 |-----------|-------------|
-| The view has not reached the caller's `X-Position-AtLeast` | `425 Too Early` — empty body, **checked before the 404** |
+| The view has not reached the caller's `X-Sequence-Position-AtLeast` | `425 Too Early` — empty body, **checked before the 404** |
 | **Single-entity** view finished with the entity absent (`view.found is False`) | `404 Not Found` |
 | **Collection** view finished with nothing to show | `200 OK` with an empty collection — **not** a 404 |
-| Query-parameter validation failure (Pydantic) | `422 Unprocessable Entity` — FastAPI does this automatically |
+| A path, query or header value fails validation, such as a malformed `UUID` id | `422 Unprocessable Entity` — FastAPI does this automatically |
 | Anything else | let FastAPI return `500` |
 
 **Views read, they don't decide.** If the requested entity has no events, return 404; otherwise return the projection. Do not raise domain errors from a projection.
@@ -199,12 +203,12 @@ Applies to the GET route in both approaches:
 
 This applies to **both** approaches, and both references implement it in their Step 4. The reasoning is in `.build-kit/CLAUDE.md` → *View positions*; the rules are:
 
-1. **Every view response reports the position it reflects**, in the `X-Current-Position` response header — on the 200, on the 404, and on the 425. The header is **omitted** when the position is `None`, which means the store is empty (on-demand) or the projection has processed nothing yet (materialized). Never substitute `0`.
-2. **Every view route accepts an optional `X-Position-AtLeast` request header.** When the view has not reached it, answer an empty `425 Too Early` — before the 404. When the header is absent, there is no precondition and the route behaves exactly as it always did.
+1. **Every view response reports the position it reflects**, in the `X-Sequence-Position` response header — on the 200, on the 404, and on the 425. The header is **omitted** when the position is `None`, which means the store is empty (on-demand) or the projection has processed nothing yet (materialized). Never substitute `0`.
+2. **Every view route accepts an optional `X-Sequence-Position-AtLeast` request header.** When the view has not reached it, answer an empty `425 Too Early` — before the 404. When the header is absent, there is no precondition and the route behaves exactly as it always did.
 
-Both come from `src/snake_case({ProjectName})/shared/view.py` (`PositionAtLeast`, `VIEW_RESPONSES`, `NOT_FOUND_RESPONSE`, `is_behind`, `view_headers`, `too_early`) — a view route imports them, it does not restate them. `VIEW_RESPONSES` covers the 200 and the 425; a single-entity view that can 404 spreads `NOT_FOUND_RESPONSE` in alongside it, so the position header is documented on that response too. The position itself is `view.last_known_position` for an on-demand view and `materialized_position(view)` for a materialized one.
+Both come from `src/snake_case({ProjectName})/shared/view.py` (`PositionAtLeast`, `VIEW_RESPONSES`, `NOT_FOUND_RESPONSE`, `is_behind`, `view_headers`, `too_early`) — a view route imports them from `snake_case({ProjectName}).shared`, it does not restate them. `VIEW_RESPONSES` covers the 200 and the 425; a single-entity view that can 404 spreads `NOT_FOUND_RESPONSE` in alongside it, so the position header is documented on that response too. The position itself is `view.last_known_position` for an on-demand view and `materialized_position(view)` for a materialized one.
 
-This is what makes read-your-writes checkable: a client keeps the `position` from a command's 201 and polls the view with it, on whatever interval it chooses. **The route never blocks and never waits** — no `view.wait()` in a handler.
+This is what makes read-your-writes checkable: a client keeps the `X-Sequence-Position` of a command's answer and polls the view with it as `X-Sequence-Position-AtLeast`, on whatever interval it chooses. **The route never blocks and never waits** — no `view.wait_for_tracked_position()` in a handler.
 
 ---
 
