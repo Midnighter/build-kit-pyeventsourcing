@@ -1,18 +1,18 @@
 ---
 name: build-automation
-description: Implements a pyeventsourcing automation slice (tracking view + Projection that fires a command, pytest tests) from a slice.json definition
+description: Implements a pyeventsourcing automation slice (a DownstreamDcbPolicy that reacts to events by issuing a command, pytest tests) from a slice.json definition
 ---
 
 # Build Automation Slice
 
-> Before doing anything else, read the slice definition from `.build-kit/.slices/<contextSlug>/<sliceFolder>/slice.json`. This file is the **source of truth** for which trigger event drives the automation and what command it fires. Never invent fields not defined there.
+> Before doing anything else, read the slice definition from `.build-kit/.slices/<contextSlug>/<sliceFolder>/slice.json`. This file is the **source of truth** for which trigger event drives the automation and what command it issues. Never invent fields not defined there.
 >
-> **These two path segments are lowercase slugs, not snake_case**, and they slug differently from each other — they are written by the `load-slice` skill, which owns the rules:
+> **These two path segments are lowercase slugs, not snake_case**, and they slug differently from each other. The `load-slice` skill writes them and owns the rules:
 >
-> - `<contextSlug>` — the context lowercased, spaces to hyphens, non-alphanumeric removed (`"My Ctx"` → `my-ctx`). Falls back to `default` when the slice has no context.
-> - `<sliceFolder>` — the slice title lowercased with **all spaces removed** and any `slice:` prefix stripped (`"Cancel Expired License"` → `cancelexpiredlicense`).
+> - `<contextSlug>`: the context lowercased, spaces to hyphens, non-alphanumeric removed (`"My Ctx"` → `my-ctx`). Falls back to `default` when the slice has no context.
+> - `<sliceFolder>`: the slice title lowercased with **all spaces removed** and any `slice:` prefix stripped (`"Ship Paid Orders"` → `shippaidorders`).
 >
-> So `CancelExpiredLicense` in the `Backoffice` context reads from `.build-kit/.slices/backoffice/cancelexpiredlicense/slice.json`. Do **not** use the `snake_case(...)` form here — that convention applies to the generated Python paths below, not to this directory. If the path you derive is missing, list the context directory rather than guessing.
+> So `ShipPaidOrders` in the `Ordering` context reads from `.build-kit/.slices/ordering/shippaidorders/slice.json`. Do **not** use the `snake_case(...)` form here; that convention applies to the generated Python paths below, not to this directory. If the path you derive is missing, list the context directory rather than guessing.
 
 Project-wide conventions (tooling, pre-commit, test layout) live in `.build-kit/CLAUDE.md`. Consult it for anything not specific to building a slice.
 
@@ -20,982 +20,482 @@ Project-wide conventions (tooling, pre-commit, test layout) live in `.build-kit/
 
 ## What an Automation Slice is
 
-An automation slice reacts to events and fires a command in response — a
-**state-change slice driven by a policy** instead of by an HTTP route.
+An automation reacts to an event by issuing a command. **One slice holds all of it:** the trigger events it subscribes to, whatever it reads to decide what to do, any call to an external system, and the command it issues with the results. The command lives in this slice's own package, next to the policy. No other slice builds it, and nothing passes it in.
 
-In this codebase that is a `Projection` running under a runner. The runner
-subscribes to the **shared, process-wide `{ProjectName}App`** via
-`application_subscription`; for each event it calls the projection's
-`process_event`, which maintains a `TrackingRecorder` view and issues the
-command. The view holds both the outstanding work and the position of the last
-processed event.
+The slice is a subclass of the library's `DownstreamDcbPolicy`. An `EventProcessor` subscribes to the event store after the position the automation has tracked, and hands each trigger to the policy:
 
-```
-{ProjectName}App  ──subscription──▶  Projection.process_event
-   (SHARED)  ▲                              │
-      │                                     ├──▶ view.add_entry(entry, tracking)
-      └────────── command ◀─────────────────┘
-                     │
-                     ▼
-             emits new event ──▶ back through the same subscription
-                                 └──▶ view.remove_entry(...)
+```text
+trigger event
+    ▼
+EventProcessor                   sets correlation_id and causation_id from the trigger
+    │  process_event(envelope, tracking)            the library's, never overridden
+    ▼
+{SliceName}Policy.policy(envelope)                  this slice
+    │  reads history, calls out, executes the command
+    ▼
+returns the command slice, or None
+    ▼
+app.save(slice_, tracking)       one append: the command's events and the position
 ```
 
-The last arrow is the point. Events the automation emits **come back through the
-same subscription**, and that is what drains the entry. The view is simultaneously
-the automation's input state and its ledger of unfinished work — but only if
-something actually reads that ledger back. See Step 4, which also covers the entries
-that arrow will never reach: a command answering "already done" emits nothing, so
-nothing comes back around for it.
+**The command's events and the trigger's position are recorded together or not at all.** A trigger is never consumed without its command, and a command that landed is never issued again. So `policy()` only decides: it **returns** the executed slice and lets the library save it. It never calls `app.do()` or `app.save()` for a command, which would append the events apart from the position.
 
-That loop only closes when the automation subscribes to the *same* application
-the command writes through. A runner that constructs its own `DcbApplication`
-gets a private in-memory store: it never sees its trigger, and the event its own
-command emits never comes back to drain the ledger. That is why Step 5 uses
-`SharedAppProjectionRunner` — see `.build-kit/CLAUDE.md` → *Projection runners*.
+Delivery is **at least once**. When anything fails before that append, the same trigger is handled again, and whatever `policy()` did outside the event store, such as an external call, happens again.
 
 ---
 
 ## Step 0 — Verify the shared runtime
 
-A slice is built *on* the shared runtime; it never carries a copy of it. Before reading the slice definition, confirm each of these exists — under `src/snake_case({ProjectName})/` unless another path is given:
+A slice is built *on* the shared runtime; it never carries a copy of it. Before reading the slice definition, confirm each of these exists under `src/snake_case({ProjectName})/`:
 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
-| `shared/api.py` | ditto — `command.py` imports its `ApiModel` |
-| `shared/command.py` | ditto — the command this automation fires subclasses its `CommandSlice` |
-| `shared/metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md`; this slice type imports its `CORRELATION_ID_KEY` and `CAUSATION_ID_KEY` |
-| `shared/telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
-| `shared/application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
-| `main.py` | ditto — including `configure_telemetry()`, `instrument_app()`, `instrument_recorder()` and `add_middleware(MetadataMiddleware)` |
-| `projection.py` | `.build-kit/CLAUDE.md` → *Projection runners*; **required** by this slice type — see Step 5 |
-| `tests/unit/test_projection.py` | ditto — the upgrade tripwire that pairs with `projection.py`; **its absence is invisible**, since a suite passes just as green without it |
-| `health.py` | `.build-kit/CLAUDE.md` → *Supervising projections*; holds the `/livez` and `/readyz` routes, required once a supervisor exists, and this slice type registers one |
+| `context/__init__.py` | ditto: the import contracts name `context`, so it exists before the first context does |
+| `shared/__init__.py` | ditto: the one import path for everything in `shared/` |
+| `shared/api.py` | ditto: `shared/__init__.py` re-exports it, so nothing in `shared` imports without it |
+| `shared/problem.py` | ditto: domain errors subclass its `DomainError` |
+| `shared/idempotency.py` | ditto: the module and its tests are in `.build-kit/references/idempotency.md`; an automation uses nothing from it, but `shared/__init__.py` re-exports it |
+| `shared/command.py` | ditto: an automation uses nothing from it, but `shared/__init__.py` re-exports it |
+| `shared/metadata.py` | ditto: the module and its tests are in `.build-kit/references/metadata.md`; this slice type uses its `command_metadata()` |
+| `shared/telemetry.py` | ditto: the module and its tests are in `.build-kit/references/telemetry.md`; this slice type uses `consumer_span` and `command_span` |
+| `shared/application.py` | ditto: including the `do()` and `save()` overrides |
+| `shared/view.py` | ditto: `shared/__init__.py` re-exports it, so nothing in `shared` imports without it |
+| `shared/supervisor.py` | ditto: the module and its tests are in `.build-kit/references/supervisor.md`; `Processors` runs the automation |
+| `main.py` | ditto: including `Processors` in the lifespan, `configure_telemetry()`, `instrument_app()`, `instrument_recorder()`, `install_problems()`, `install_idempotency()` and `add_middleware(MetadataMiddleware)` |
+| `worker.py` | ditto: compose runs it and the import contracts name it |
+| `health.py` | `.build-kit/CLAUDE.md` → *Supervising projections*; holds the `/livez` and `/readyz` routes. This slice type registers a processor, so the project's first one adds it in Step 5 |
+| `shared/auth.py` | not used by this slice type, which serves no route; leave it alone if absent |
 
-A missing module is an incomplete setup, not an opt-out — in particular, **do not skip a slice's instrumentation because `telemetry.py` is absent.** Create what is missing, run the test suites, and commit it on its own as a `chore:` **before** starting the slice: a shared-runtime module folded into a `feat:` commit is unreviewable and reads as slice-specific when it is not.
+A missing module is an incomplete setup, not an opt-out. In particular, **do not skip a slice's instrumentation because `telemetry.py` is absent.** Create what is missing, run the test suites, and commit it on its own as a `chore:` **before** starting the slice: a slice commit may not touch `shared/`.
 
-If everything is present, change nothing. Import from these modules and move on.
+If everything is present, change nothing. Import from `snake_case({ProjectName}).shared`, never from a module inside it, and move on.
 
 ---
 
 ## Step 1 — Read the slice.json
 
-Extract:
-- **sliceName** — the automation's name
-- **context** — bounded context
-- **processors[]** — the automation element. Its `dependencies` name the inbound read models and the **OUTBOUND `COMMAND`** it fires.
-- **commands[]** — the command's data fields
-- **events[]** — the events that command emits (these close the loop; see Step 3). Check for a **failure event** among them — a "… failed" outbound event enables the retry loop in Step 4b. Its absence is not a blocker; `drain()` covers recovery either way.
-- **specifications[]** — test scenarios. Specs expecting the failure event are describing the automation's retry behaviour, not just the command's validation. If empty, still write at least the trigger-fires-the-command path, the emitted-event-drains-the-entry path, and the `drain()` recovery case.
+From the slice definition, extract:
 
-> **Slice documentation**: the slice's own `description` (slice.json, top level — markdown with the general rules and information about the slice) states what the slice covers and which rules apply. Read it before building; its rules, defaults and constraints are requirements like the specifications (never override them, never invent beyond them), and an `## Implementation Guidelines` section in it is to be followed. Absent when the slice has none.
+- **sliceName**: the automation's name
+- **context**: the bounded context
+- **processors[]**: the automation element. Its `dependencies` name what flows in (the trigger events, and any read model) and the **OUTBOUND `COMMAND`** it issues.
+- **commands[]**: the command's data fields
+- **events[]**: the events the command records. Look for a **failure event** among them, such as "Shipment Refused".
+- **specifications[]**: test scenarios. If empty, still write the tests Step 6 lists.
 
-> **Business rules**: slice.json may carry a top-level `businessRules` (markdown) — the slice's *general* business rules. They are context only: the GWT `specifications[]` are the concrete, stronger source, so derive behaviour and tests from the scenarios. Read the rules first to understand the intent; where a scenario contradicts a rule, follow the scenario and flag the gap in a code comment or with `npx @eventmodelers/cli info "<line>" --kind note` instead of silently resolving it. A rule no scenario illustrates is a gap too: note it, don't invent behaviour.
+> **Slice documentation**: the slice's own `description` (slice.json, top level: markdown with the general rules and information about the slice) states what the slice covers and which rules apply. Read it before building; its rules, defaults and constraints are requirements like the specifications (never override them, never invent beyond them), and an `## Implementation Guidelines` section in it is to be followed. Absent when the slice has none.
 
-> **Chapter info**: if `chapters.json` exists in the context folder (next to `index.json`, the parent of the slice's folder), read it too. Take the entry whose `id` equals the slice's `chapterId`: its `description` (markdown on what the chapter covers) and, for the lane the slice's elements sit in (match their `lane` / `aggregate` to a lane `label`), that lane's `description`. They carry the same weight as the slice documentation — rules, defaults and constraints are requirements, an `## Implementation Guidelines` section is to be followed — and where they conflict with the slice's own `description`, the slice wins. Skip silently when the file, the entry or the descriptions are absent.
+> **Business rules**: slice.json may carry a top-level `businessRules` (markdown): the slice's *general* business rules. They are context only: the GWT `specifications[]` are the concrete, stronger source, so derive behaviour and tests from the scenarios. Read the rules first to understand the intent; where a scenario contradicts a rule, follow the scenario and flag the gap in a code comment or with `npx @eventmodelers/cli info "<line>" --kind note` instead of silently resolving it. A rule no scenario illustrates is a gap too: note it, don't invent behaviour.
 
-> **Comments & description**: each element carries a `comments: string[]` array (board comments) and a `description` field — use them as implementation hints, and resolve consumed comments via `POST <BASE_URL>/api/org/<ORG_ID>/boards/<BOARD_ID>/nodes/<nodeId>/comments/<commentId>/resolve`. When `/connect` finds no credentials (as in a `run --local` build), skip resolving comments and don't ask for them.
+> **Chapter info**: if `chapters.json` exists in the context folder (next to `index.json`, the parent of the slice's folder), read it too. Take the entry whose `id` equals the slice's `chapterId`: its `description` (markdown on what the chapter covers) and, for the lane the slice's elements sit in (match their `lane` / `aggregate` to a lane `label`), that lane's `description`. They carry the same weight as the slice documentation (rules, defaults and constraints are requirements, an `## Implementation Guidelines` section is to be followed), and where they conflict with the slice's own `description`, the slice wins. Skip silently when the file, the entry or the descriptions are absent.
+
+> **Comments & description**: each element carries a `comments: string[]` array (board comments) and a `description` field. Use them as implementation hints, and resolve consumed comments via `POST <BASE_URL>/api/org/<ORG_ID>/boards/<BOARD_ID>/nodes/<nodeId>/comments/<commentId>/resolve`. When `/connect` finds no credentials (as in a `run --local` build), skip resolving comments and don't ask for them.
+
+### The trigger belongs to this context
+
+The automation subscribes to events declared in its own context's `events.py`. Contexts are independent, so it **never imports another context's event classes**, and never reaches them by a topic string or a dynamic import either. A `TRANSLATION` slice whose trigger is an event of its own context, such as an external event that a webhook recorded, is built exactly like any other automation. If the board draws the trigger in *another* context, the automation needs a translation into this one first. This skill does not build that crossing, so use `/request-feedback`.
 
 ### Placeholder grammar
 
-Every placeholder in the templates below is **PascalCase**. There is only one form;
-derive it once and reuse it verbatim.
+Every placeholder in the templates below is **PascalCase**. There is only one form; derive it once and reuse it verbatim.
 
 | Placeholder | Derived from | Example |
 |-------------|--------------|---------|
-| `{SliceName}` | `sliceName` in PascalCase | `CancelExpiredLicenses` |
-| `{TriggerEventName}` | the inbound event that starts the automation, PascalCase | `LicenseExpired` |
-| `{EmittedEventName}` | the event the fired command emits, PascalCase | `LicenseCancelled` |
-| `{FailureEventName}` | **optional** — the "… failed" outbound event, PascalCase. Only when the model defines one | `LicenseCancellationFailed` |
-| `{EntryName}` | the work-item dataclass, `{SliceName}Entry` unless the model names it | `CancelExpiredLicensesEntry` |
-| `{CommandSliceName}` | the `Slice` the automation fires, PascalCase | `CancelLicense` |
-| `{Context}` | bounded context in PascalCase | `Backoffice` |
+| `{SliceName}` | `sliceName` in PascalCase | `ShipPaidOrders` |
+| `{TriggerEventName}` | the inbound event that starts the automation | `OrderPaid` |
+| `{CommandName}` | the OUTBOUND command | `ShipOrder` |
+| `{EmittedEventName}` | the event the command records | `OrderShipped` |
+| `{FailureEventName}` | **optional**: the failure event, only when the model defines one | `ShipmentRefused` |
+| `{ErrorName}` | a reason the command is refused | `OrderAlreadyShipped` |
+| `{Context}` | bounded context in PascalCase | `Ordering` |
 | `{ProjectName}` | `project.name` in `pyproject.toml`, PascalCase | `MyProject` |
 
-`{ProjectName}` is the one placeholder that does **not** come from the slice definition —
-read it once from `[project] name` in `pyproject.toml`. It is already fixed for the whole
-repository, so `snake_case({ProjectName})` is simply the existing top-level package under
-`src/`; confirm it there rather than deriving a name that does not exist on disk.
-
-Filesystem paths, Python module names, and environment-variable prefixes are **derived
-from the PascalCase placeholder at code-generation time**, not carried as separate
-placeholders:
-
-- Python module / package path → lowercase PascalCase split on word boundaries, joined
-  with `_` (e.g. `CancelExpiredLicenses` → `cancel_expired_licenses`).
-- Environment-variable prefix → the snake_case form upper-cased, written
-  `upper_snake_case({SliceName})` (e.g. `CancelExpiredLicenses` →
-  `CANCEL_EXPIRED_LICENSES`). This is what scopes the view's `PERSISTENCE_MODULE` — see
-  *Choosing the view's backend* in Step 3.
-
-There is no route-prefix transform: an automation has no `routes.py` (Step 2).
-
-Apply these transforms mechanically; do not introduce new placeholder tokens.
+`{ProjectName}` is the one placeholder that does **not** come from the slice definition. Read it once from `[project] name` in `pyproject.toml`; `snake_case({ProjectName})` is the existing top-level package under `src/`, so confirm it there. Python module and package paths are the PascalCase name split on word boundaries, lowercased and joined with `_` (`ShipPaidOrders` → `ship_paid_orders`). There is no URL: an automation has no route.
 
 ---
 
-## Step 2 — Build the command handler
+## Step 2 — Declare the events
 
-The command the automation fires is an ordinary state-change slice, and it is a
-**separate artifact** — not part of this slice's files-to-create tree. Build it with
-**build-state-change**, which creates
-`src/snake_case({ProjectName})/context/snake_case({Context})/events.py` and
-`src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({CommandSliceName})/slice.py`,
-then come back here. The automation reuses that `Slice` unchanged; the only difference
-is what invokes it.
+Add the events this slice records to `src/snake_case({ProjectName})/context/snake_case({Context})/events.py`, following the *Event pattern* in Step 2 of `build-state-change`. The trigger event is usually there already, from the slice that records it; add it if not. Do not remove existing ones.
 
-Two automation-specific constraints that build-state-change will not tell you:
-
-- **Do NOT create a `routes.py`** for the automation itself — it is not driven over HTTP.
-  (The command slice may still have one if the model also exposes it to users.)
-- **The slice that emits the *trigger* event is a webhook ingress, and is addressed as
-  one.** When the trigger comes from outside, its route records an external event rather
-  than running a command — the domain's own command is what *this* automation fires,
-  downstream. build-state-change builds that route; its step 3 covers the shape
-  (`POST /webhooks/{external-event}`, tagged `webhooks`, answering 202). Do not let the
-  slice's name decide: an `ExternalRegisterX` slice reads like a command, while the
-  element actually crossing the wire is the event `X Registered`.
-- **The command slice's boundary must be satisfiable from the trigger event alone.** The
-  automation has no request body to fall back on: whatever `consistency_boundary()`
-  selects on has to be reconstructible from the fields the trigger carries.
+**Read how the emitting slice tags the trigger**, and whether its events carry the ids you need. The command and the queries below find history by those tags.
 
 ---
 
-## Step 3 — Create `projection.py`
+## Step 3 — Create `slice.py`: the command
 
-File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/slice.py`
 
-Four pieces live here: the view (its abstract interface plus a concrete
-implementation), the `Projection` that maintains it, and the two module-level factories
-`create_view()` and `create_runner()` used by both the app lifespan and the tests
-(Step 5).
+The command is a plain `CommandSlice`. **It takes no idempotency key**: the tracking position already keeps a trigger from being handled twice. It is this slice's own class even when another slice issues a command of the same name, because slices never import each other.
 
-**The two factories are separate on purpose.** The view is the automation's ledger and
-must outlive any single runner: the supervisor rebuilds a dead runner over the *same*
-view, so it resumes at `max_tracking_id` with its outstanding entries intact. If
-`create_runner()` also built the view, every restart would strand the pending work and
-replay from zero.
-
-The templates below are shown one piece at a time. Together they need these imports and
-module-level constants:
+The worked example is `ShipPaidOrders`: substitute your entity (`order`, `order_id`), events and rules.
 
 ```python
-import logging
-import os
-from abc import abstractmethod
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from uuid import UUID  # noqa: TC003
 
-from eventsourcing.domain import (
-    TaggedEvent,
-    get_metadata_from_context,
-    put_metadata_in_context,
-)
-from eventsourcing.errors import InfrastructureFactoryError
-from eventsourcing.persistence import InfrastructureFactory, Tracking, TrackingRecorder
-from eventsourcing.popo import POPOTrackingRecorder
-from eventsourcing.projection import Projection
-from eventsourcing.pydantic import Decision
-from eventsourcing.utils import Environment, EnvType, get_topic
+from eventsourcing import Selector, event
+from eventsourcing.pydantic import CommandSlice
 
 from snake_case({ProjectName}).context.snake_case({Context}).events import (
     {EmittedEventName},
+)
+from snake_case({ProjectName}).shared import DomainError
+
+
+class {ErrorName}(DomainError):  # noqa: N818
+    """The order is already shipped."""
+
+    problem_type = "order_already_shipped"
+    title = "Order is already shipped"
+    detail = "An order is shipped only once."
+
+
+class {CommandName}Slice(CommandSlice):
+    """
+    Ship an order that has not been shipped.
+
+    The order id comes from the trigger event, so there is none to verify.
+    """
+
+    def __init__(self, order_id: UUID) -> None:
+        self.order_id = order_id
+        self.shipped = False
+
+    def consistency_boundary(self) -> list[Selector]:
+        """Select what has happened to this order."""
+        return [Selector(types=[{EmittedEventName}], tags=[f"order:{self.order_id}"])]
+
+    @event({EmittedEventName})
+    def _(self) -> None:
+        self.shipped = True
+
+    def execute(self) -> None:
+        """Ship the order."""
+        if self.shipped:
+            raise {ErrorName}
+        self.trigger_event(
+            {EmittedEventName},
+            [f"order:{self.order_id}"],
+            order_id=self.order_id,
+        )
+```
+
+- **Ids come from the trigger event.** The command can only use what the trigger carries, or what the automation reads with it (*Reading before acting*, Step 4).
+- **The rules still matter.** Tracking stops one trigger from being handled twice, not two triggers for the same work, as when a sender records the same fact again. The command refuses the second.
+- **One domain error per reason**, a `DomainError` subclass (`.build-kit/CLAUDE.md` → *Domain rejections*). No route answers it; the policy catches it.
+- **`policy()` returns one slice**, so a trigger that calls for several events has one command record them all.
+- The boundary rules of `build-state-change` apply, **selector tags ⊆ trigger tags** above all.
+
+### A command that creates an entity
+
+The policy mints the new id, as a route does (ADR025), and passes it in. **Select what makes a second entity wrong, by the trigger's ids.** A boundary over the new id alone can never refuse, so a second trigger would create a second entity. The worked example opens one loyalty account per customer:
+
+```python
+class {CommandName}Slice(CommandSlice):
+    """Open a loyalty account for a customer who has none."""
+
+    def __init__(self, account_id: UUID, customer_id: UUID) -> None:
+        self.account_id = account_id
+        self.customer_id = customer_id
+        self.opened = False
+
+    def consistency_boundary(self) -> list[Selector]:
+        """Select the customer's account, if there is one."""
+        return [
+            Selector(
+                types=[{EmittedEventName}],
+                tags=[f"customer:{self.customer_id}"],
+            ),
+        ]
+
+    @event({EmittedEventName})
+    def _(self) -> None:
+        self.opened = True
+
+    def execute(self) -> None:
+        """Open the account."""
+        if self.opened:
+            raise {ErrorName}
+        self.trigger_event(
+            {EmittedEventName},
+            [f"loyalty-account:{self.account_id}", f"customer:{self.customer_id}"],
+            account_id=self.account_id,
+            customer_id=self.customer_id,
+        )
+```
+
+A redelivered trigger mints another id, which is harmless because the first attempt recorded nothing. It is not harmless to an external system: key a call on the trigger's ids, never on the minted one.
+
+---
+
+## Step 4 — Create `projection.py`: the policy
+
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
+
+```python
+from typing import override
+
+from eventsourcing import Tagged
+from eventsourcing.pydantic import CommandSlice, Decision, DownstreamDcbPolicy
+from eventsourcing.utils import get_topic
+
+from snake_case({ProjectName}).context.snake_case({Context}).events import (
     {TriggerEventName},
 )
-from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({CommandSliceName}).slice import (
-    {CommandSliceName}Slice,
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).slice import (
+    {CommandName}Slice,
 )
-from snake_case({ProjectName}).projection import SharedAppProjectionRunner
 from snake_case({ProjectName}).shared import (
-    CAUSATION_ID_KEY,
-    CORRELATION_ID_KEY,
+    DomainError,
     {ProjectName}App,
+    command_metadata,
+    command_span,
+    consumer_span,
 )
 
-logger = logging.getLogger(__name__)
 
-MAX_ATTEMPTS = 3   # tune per model; see Step 4c
+class {SliceName}Policy(DownstreamDcbPolicy[Tagged[Decision]]):
+    """Ship each order once it is paid."""
+
+    application_class = {ProjectName}App
+    default_context_name = "snake_case({SliceName})"
+    topics = (get_topic({TriggerEventName}),)
+
+    @override
+    def policy(self, envelope: Tagged[Decision]) -> CommandSlice | None:
+        """Issue the command for a trigger, for the processor to save."""
+        with consumer_span(envelope, "snake_case({SliceName})"):
+            match envelope.decision:
+                case {TriggerEventName}(order_id=order_id):
+                    slice_ = {CommandName}Slice(order_id)
+                case _:
+                    return None
+            self.app.repository.advance(slice_)
+            try:
+                with command_metadata(), command_span(slice_):
+                    slice_.execute()
+            except DomainError:
+                return None
+            return slice_
 ```
 
-Add `{FailureEventName}` to the events import, and `Record{FailureEventName}Slice` to the
-slice imports, only when the model defines one (Step 4b). `get_metadata_from_context` is
-used by the acceptance tests (Step 6) rather than by `projection.py` itself.
+> The templates omit the copyright header and module docstring for brevity. Every real file needs them (`.build-kit/CLAUDE.md` → *Pre-commit compliance rules*).
 
-### Choosing the view's backend
+- **Export the class, and nothing to build it with.** `Processors` calls `{SliceName}Policy(app)` with an application it owns, afresh at every restart. Keep the constructor as inherited, and keep no state on the policy.
+- **`application_class = {ProjectName}App`**: the inherited default is the library's plain `DcbApplication`, whose saves get no save span (ADR031). Do not build the policy with `construct()`, here or in tests: it reads the application's settings under the automation's name, and so gets an in-memory store in a deployment.
+- **`topics`** lists every trigger event, and only triggers. The command's own events need no subscription. For several triggers, list each and add a `case`.
+- **Keep `case _:`.** `policy()` returning `None` still advances the position.
+- **Always `advance()` before `execute()`.** The save is conditional on the boundary after the position the slice last read. A slice that never read fails on any matching event at all.
+- **`command_metadata()` stamps `created_at`.** The processor sets only `correlation_id` and `causation_id`, so without it the automation's events carry no `created_at` (ADR018). It goes outside `command_span`, which reads the `correlation_id` and puts the `traceparent` on the events as they are triggered.
+- **`consumer_span` wraps the whole of `policy()`**, linked to the span that wrote the trigger. The processor saves after `policy()` returns, in the save span's own trace.
+- **Copy no other metadata from the trigger**, least of all a principal: no caller authenticated this command, and `causation_id` leads to the event that names one.
 
-`{SliceName}View` extends `eventsourcing.persistence.TrackingRecorder`, which is
-abstract. The library ships two concrete tracking recorders usable with a DCB
-application:
+### What `policy()` does with each outcome
 
-| Recorder | Module | Use for |
-|----------|--------|---------|
-| `POPOTrackingRecorder` | `eventsourcing.popo` | In-memory. The default, and what the tests in Steps 6–7 use. Lost on process exit. |
-| `PostgresTrackingRecorder` | `eventsourcing.postgres` | Durable, shared across processes. Production. |
+| Outcome | `policy()` | Position |
+|---------|------------|----------|
+| The command succeeds | returns the slice | advances, in the same append as its events |
+| A domain refusal | returns `None`, or a failure slice | advances |
+| The trigger calls for nothing | returns `None` | advances |
+| Anything else raises | lets it raise | does **not** advance |
 
-> The library also ships a `SQLiteTrackingRecorder`, but **do not use it here.** The DCB
-> write side provides factories only for `eventsourcing.dcb.popo` and
-> `eventsourcing.dcb.postgres_tt`, so a `DcbApplication` cannot run on SQLite — and a
-> durable view paired with a non-durable event store buys nothing.
+**Anything else stops the processor, and that is the design** (ADR030). `supervise()` rebuilds it with backoff (ADR032), and the trigger is delivered again. A passing fault, such as a network error or an append that another writer got in ahead of, heals on a retry. One that repeats without progress is given up on after `MAX_FAILURES` attempts: the API then answers `/readyz` with 503, and the worker exits with status 1. Every later trigger waits until someone fixes it.
 
-**The backend is chosen per view, by environment.** No code changes to move a ledger:
-the view is built through `InfrastructureFactory.construct(...).tracking_recorder(view_class)`,
-and the factory is resolved from the **`PERSISTENCE_MODULE` environment variable**. So:
+So **write no `except Exception`**, and no retry loop. Catch the domain's refusals and nothing wider. The kit has no dead-letter path for a trigger that always fails; [issue #2](https://github.com/Midnighter/build-kit-pyeventsourcing/issues/2) tracks one.
 
-- The view class must subclass the concrete recorder matching the configured factory —
-  a `POPOFactory` asserts `issubclass(view_class, POPOTrackingRecorder)`,
-  `PostgresFactory` asserts `PostgresTrackingRecorder`. That is why `create_view()`
-  (Step 5) picks the class from `_VIEW_CLASSES` with the same lookup the factory makes,
-  and fails with a message naming the variable to set when the module has no
-  implementation, instead of tripping the factory's bare `assert`.
-- The environment is **name-scoped to `Projection.name`**. `Environment.get` tries
-  `{NAME.upper()}_{KEY}` before the bare `{KEY}`, so
-  `upper_snake_case({SliceName})_PERSISTENCE_MODULE` configures *this view* without
-  touching the `DcbApplication`'s own persistence. The view and the event store can sit
-  on different backends. This is why Step 5 constructs an `Environment` named after the
-  projection.
+### A failure event
 
-Unset, every ledger is in memory. To make this one durable, add
-`Postgres{SliceName}View` to `_VIEW_CLASSES` and set
-`upper_snake_case({SliceName})_PERSISTENCE_MODULE: "eventsourcing.postgres"` in the app
-service's environment in `compose.yaml`; other views stay where they are.
-
-Default to **POPO only** unless the slice definition asks for durability — an unused
-second implementation is dead code that still has to be maintained. The abstract
-`{SliceName}View` interface is what makes adding it later cheap.
-
-The two implementations do not share a locking or persistence idiom — do not copy one
-into the other:
-
-| | POPO | Postgres |
-|---|---|---|
-| Mutual exclusion | `with self._database_lock:` (an `RLock`, POPO-only — it does not exist on the SQL recorders) | a transaction: `with self.datastore.transaction(commit=True) as curs:` |
-| Recording tracking | `self._insert_tracking(tracking)` | `self._insert_tracking(curs, tracking)` — takes the cursor, so the entry and its tracking row commit atomically |
-| Duplicate-tracking check | call `self._assert_tracking_uniqueness(tracking)` yourself | enforced by the tracking table's primary key; `_insert_tracking` raises `IntegrityError` — so put it **first** in a mutating method, and a redelivered notification does no domain work before the rollback |
-| Extra tables | none — plain Python containers on `self` | append `CREATE TABLE IF NOT EXISTS ...` to `self.sql_create_statements` in `__init__`, **after** `super().__init__()` — `PostgresRecorder.__init__` assigns that attribute a fresh list, so an earlier append is silently discarded. The factory calls `create_table()` when `CREATE_TABLE` is not disabled |
-| Releasing resources | nothing to release | `close()` closes the datastore's connection pool — see *Wiring it into the app lifespan* |
-
-Give `{SliceName}View` a concrete, do-nothing `close()` alongside its abstract
-methods, and override it only on the Postgres implementation. It must not be
-abstract: the lifespan calls it without knowing which backend it built, and a
-POPO-only project would otherwise have to implement a method that does nothing.
-
-A Postgres `__init__` takes `(self, datastore: PostgresDatastore, **kwargs)` —
-the factory supplies `datastore` and a `tracking_table_name` derived from
-`Projection.name`, so the signature must forward `**kwargs` rather than fix its
-own. **Leave `**kwargs` unannotated** (`.build-kit/CLAUDE.md` → *Pre-commit
-compliance rules*).
-
-In both cases the point is the same: **the entry and its `Tracking` must be persisted in
-one atomic step**, so a crash cannot leave the view holding a work item whose position
-was never recorded — or, worse, a recorded position with no work item, which is an
-orphaned command that `drain()` can never recover. That is what every mutating method
-below takes a `tracking` argument for.
-
-### The view
-
-The automation's view is a **ledger of unfinished work**, not accumulated read-model
-state. That shapes the interface: entries are added when the trigger arrives and
-**removed** when the emitted event confirms the command landed, so alongside `add_entry`
-there is a `remove_entry` — and `get_entries()` takes **no argument**, because `drain()`
-(Step 4) needs every outstanding item, not one entity's.
+**Only when the model defines one.** The refusal is then recorded by a second command in `slice.py`:
 
 ```python
-from abc import abstractmethod
-from dataclasses import dataclass, replace
+class Record{FailureEventName}Slice(CommandSlice):
+    """Record that an order could not be shipped."""
 
-from eventsourcing.persistence import Tracking, TrackingRecorder
-from eventsourcing.popo import POPOTrackingRecorder
+    def __init__(self, order_id: UUID, reason: str) -> None:
+        self.order_id = order_id
+        self.reason = reason
 
+    def consistency_boundary(self) -> list[Selector]:
+        """Select the order's earlier failures."""
+        return [Selector(types=[{FailureEventName}], tags=[f"order:{self.order_id}"])]
 
-@dataclass
-class {EntryName}:
-    """
-    One outstanding unit of work: a command that has not yet been confirmed.
-
-    The causal ids are stored alongside the work, not derived at command time,
-    because `drain()` (Step 4a) runs with no triggering envelope in hand.
-    Without them a retried command would be re-rooted into a fresh flow — the
-    same causal step, recorded as if it were a new cause. They are nullable so
-    that rows written before this ledger carried them still load.
-    """
-
-    entity_id: str
-    field: str
-    attempts: int = 0          # see Step 4c
-    correlation_id: str | None = None
-    causation_id: str | None = None
-
-
-class {SliceName}View(TrackingRecorder):
-    """Abstract ledger of {SliceName} work items."""
-
-    @abstractmethod
-    def add_entry(self, entry: {EntryName}, tracking: Tracking) -> None:
-        """Record an outstanding entry, atomically with the tracking position."""
-
-    @abstractmethod
-    def remove_entry(self, entity_id: str, tracking: Tracking) -> None:
-        """Drop the entry for `entity_id`, atomically with the tracking position.
-
-        Must be a no-op when no entry exists — the emitted event may arrive for
-        work this process never recorded.
-        """
-
-    @abstractmethod
-    def discard_entry(self, entity_id: str) -> None:
-        """Drop the entry for `entity_id` without recording a position.
-
-        The same deletion as `remove_entry`, minus the tracking, because
-        neither caller has a position to record: on the trigger path
-        `add_entry` already wrote this event's, and re-inserting it would
-        raise; `drain()` is not processing an event at all.
-
-        Must be a no-op when no entry exists.
-        """
-
-    @abstractmethod
-    def get_entries(self) -> list[{EntryName}]:
-        """Return copies of every outstanding entry."""
-
-    @abstractmethod
-    def count_attempt(self, entity_id: str) -> None:
-        """Increment the attempt counter for `entity_id`."""
-
-
-class POPO{SliceName}View(POPOTrackingRecorder, {SliceName}View):
-    """In-memory {SliceName} ledger, backed by the POPO tracking recorder."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._entries: dict[str, {EntryName}] = {}
-
-    def add_entry(self, entry: {EntryName}, tracking: Tracking) -> None:
-        """Record an outstanding entry, atomically with the tracking position."""
-        with self._database_lock:
-            self._assert_tracking_uniqueness(tracking)
-            self._entries[entry.entity_id] = entry
-            self._insert_tracking(tracking)
-
-    def remove_entry(self, entity_id: str, tracking: Tracking) -> None:
-        """Drop the entry for `entity_id`, atomically with the tracking position."""
-        with self._database_lock:
-            self._assert_tracking_uniqueness(tracking)
-            self._entries.pop(entity_id, None)
-            self._insert_tracking(tracking)
-
-    def discard_entry(self, entity_id: str) -> None:
-        """Drop the entry for `entity_id` without recording a position."""
-        with self._database_lock:
-            self._entries.pop(entity_id, None)
-
-    def get_entries(self) -> list[{EntryName}]:
-        """Return copies of every outstanding entry."""
-        with self._database_lock:
-            return [replace(entry) for entry in self._entries.values()]
-
-    def count_attempt(self, entity_id: str) -> None:
-        """Increment the attempt counter for `entity_id`."""
-        with self._database_lock:
-            if (entry := self._entries.get(entity_id)) is not None:
-                entry.attempts += 1
+    def execute(self) -> None:
+        """Record the failure."""
+        self.trigger_event(
+            {FailureEventName},
+            [f"order:{self.order_id}"],
+            order_id=self.order_id,
+            reason=self.reason,
+        )
 ```
 
-Notes on the template:
+Its boundary is an ordinary one. The policy advances it before it executes, so a second failure for the same order is appended after the first.
 
-- **Keyed by `entity_id`, one entry per entity.** A second trigger for the same entity
-  replaces the outstanding entry rather than queueing a duplicate command. If the model
-  genuinely allows concurrent work items per entity, key on whatever the model makes
-  unique instead — but then `remove_entry` needs that key too, not `entity_id`.
-- **`count_attempt` and `discard_entry` do not take a `tracking`.** `count_attempt` is
-  called from `drain()` and the retry path, which are not processing a new event, so
-  there is no position to record. `discard_entry` is called from `_fire` (Step 3), which
-  reaches it on *both* paths — and on the trigger path `add_entry` has already written
-  that event's position, so passing it again would raise `IntegrityError`. Give the two
-  deleting methods one shared private helper on the Postgres implementation, or
-  `remove_entry` and `discard_entry` will drift apart.
-- **`get_entries()` returns copies** (`replace(entry)`), or callers mutate view state
-  through the returned dataclasses.
-
-### topics — list the emitted event too
+In `projection.py`, two commands now run the same way, so move that into a method. The `match` and everything after it in `policy()` become:
 
 ```python
-topics = (get_topic({TriggerEventName}), get_topic({EmittedEventName}))
+            match envelope.decision:
+                case {TriggerEventName}(order_id=order_id):
+                    try:
+                        return self._execute({CommandName}Slice(order_id))
+                    except {ErrorName}:
+                        return None  # Done already, as for a repeated trigger.
+                    except DomainError as exc:
+                        return self._execute(
+                            Record{FailureEventName}Slice(order_id, exc.detail),
+                        )
+                case _:
+                    return None
+
+    def _execute(self, slice_: CommandSlice) -> CommandSlice:
+        """Decide a command against its history."""
+        self.app.repository.advance(slice_)
+        with command_metadata(), command_span(slice_):
+            slice_.execute()
+        return slice_
 ```
 
-Two topics is the baseline, and both are mandatory. The **emitted** event is what drains
-the entry once the command succeeds; omit it and the view grows forever, holding every
-licence it ever cancelled.
+Record only the refusals the model calls a failure. Catch one that means the work is already done first, by its own class, and return `None`.
 
-Add a third topic, `get_topic({FailureEventName})`, **only if** the model defines a
-failure event (Step 1). Models without one still work — `drain()` covers recovery either
-way (Step 4a).
+### Reading before acting
 
-### The command port
+When the trigger does not say enough, or only some triggers call for the command, read the history with a `QuerySlice` in `slice.py`:
 
 ```python
-CommandPort = Callable[[{EntryName}], None]
+class OrderToShip(QuerySlice):
+    """Where an order goes, and whether it is still wanted."""
 
+    def __init__(self, order_id: UUID) -> None:
+        self.order_id = order_id
+        self.address: str | None = None
+        self.cancelled = False
 
-def _no_command(entry: {EntryName}) -> None:
-    """Discard the command — the default when no port is injected."""
+    def consistency_boundary(self) -> list[Selector]:
+        """Select the order's placement and cancellation."""
+        return [
+            Selector(
+                types=[OrderPlaced, OrderCancelled],
+                tags=[f"order:{self.order_id}"],
+            ),
+        ]
 
+    @event(OrderPlaced)
+    def _(self, address: str) -> None:
+        self.address = address
 
-AlreadyAppliedPort = Callable[[BaseException], bool]
-
-
-def _no_already_applied(error: BaseException) -> bool:  # noqa: ARG001
-    """Treat nothing as already-applied — the default when no port is injected."""
-    return False
-
-
-class {SliceName}Projection(
-    Projection[{SliceName}View, TaggedEvent[Decision]],
-):
-    """..."""
-
-    name = "snake_case({SliceName})"
-    topics = (get_topic({TriggerEventName}), get_topic({EmittedEventName}))
-
-    def __init__(
-        self,
-        view: {SliceName}View,
-        command: CommandPort = _no_command,
-        already_applied: AlreadyAppliedPort = _no_already_applied,
-    ) -> None:
-        super().__init__(view=view)
-        self._command = command
-        self._already_applied = already_applied
+    @event(OrderCancelled)
+    def _(self) -> None:
+        self.cancelled = True
 ```
-
-The command is **injected, not reached for**. A `Projection` receives only its view,
-never the application, so it has no path to the write side on its own — and it should
-not: injection is what makes the projection testable with no app, no runner, and no
-background thread. `create_runner()` (Step 5) closes the port over the shared
-application.
-
-**`already_applied` is a second, narrower port**, for a domain that raises its own
-idempotency guard when a command is re-issued against work it has already done (Step 4a
-describes exactly when that happens). It answers one question — "does this exception mean
-the command already succeeded?" — and its default answers "no" for everything, so a model
-with no such guard is unaffected. Inject it the same way as `command`: `create_runner()`
-closes it over the concrete exception the domain's command slice raises.
-
-**A model with a failure event adds a third port, `failure`, to this same `__init__`** —
-Step 4b has the signature. Two ports is the complete list only for a model without one.
-
-### process_event
 
 ```python
-    def process_event(
-        self,
-        envelope: TaggedEvent[Decision],
-        tracking: Tracking,
-    ) -> None:
-        """..."""
-        match envelope.decision:
-            case {TriggerEventName}(field=field, entity_id=entity_id):
-                entry = {EntryName}(
-                    entity_id=entity_id,
-                    field=field,
-                    correlation_id=envelope.metadata.get(CORRELATION_ID_KEY),
-                    causation_id=str(envelope.uuid),
-                )
-                # Record before commanding: a lingering entry is the observable
-                # signal that the command did not land. It also puts the causal
-                # ids somewhere durable before they are needed, which is what
-                # lets `drain()` retry in the same flow rather than a new one.
-                self.view.add_entry(entry, tracking)
-                self._fire(entry)
-            case {EmittedEventName}(entity_id=entity_id):
-                self.view.remove_entry(entity_id, tracking)
-            case _:
-                self.view.insert_tracking(tracking)
+                case {TriggerEventName}(order_id=order_id):
+                    order = self.app.do(OrderToShip(order_id))
+                    if order.address is None or order.cancelled:
+                        return None
+                    slice_ = {CommandName}Slice(order_id, order.address)
 ```
 
-**Order matters.** `add_entry(..., tracking)` first, then the command. This gives
-at-most-once command delivery and leaves the todo view doubling as the retry
-ledger — an entry that never drained is a command that never landed.
+`app.do()` is right for a query, which appends nothing. The save does not check what the query read, so an event that must stop the command belongs in the **command's** boundary and rules too.
 
-Keep the `case _:` wildcard and its `insert_tracking`. `match` is
-exhaustive-by-branch, not exhaustive-by-topics, and a branch that skips the
-tracking write makes every later `wait()` hang until timeout.
+An automation runs only when a trigger is recorded. Nothing here runs on a timer.
 
-### Firing the command
+### Calling an external system
 
-At module level, alongside the ports:
+The call is part of this slice: a method on the policy, made before the command, whose result the command records. The worked example books a courier, who may refuse:
 
 ```python
-def _causation_metadata(entry: {EntryName}) -> dict[str, str]:
-    """Derive the metadata naming this entry's trigger as the direct cause."""
-    metadata: dict[str, str] = {}
-    if entry.correlation_id is not None:
-        metadata[CORRELATION_ID_KEY] = entry.correlation_id
-    if entry.causation_id is not None:
-        metadata[CAUSATION_ID_KEY] = entry.causation_id
-    return metadata
-```
+class CourierRefused(DomainError):  # noqa: N818
+    """The courier will not take the order."""
 
-And as a method on `{SliceName}Projection`, beside `process_event`:
+    problem_type = "courier_refused"
+    title = "Courier refused"
+    detail = "The courier does not deliver there."
+```
 
 ```python
-    def _fire(self, entry: {EntryName}) -> None:
-        """Issue the command under the entry's own metadata, swallowing failures."""
-        try:
-            with put_metadata_in_context(_causation_metadata(entry)):
-                self._command(entry)
-        except Exception as error:
-            if self._already_applied(error):
-                # Not a failure: the command's own idempotency guard answered,
-                # and it only answers this way after replaying the entity's
-                # history, so it is proof the work landed — the same proof the
-                # completion event would have carried. Take it as the
-                # completion signal and drop the entry here (Step 4).
-                self.view.discard_entry(entry.entity_id)
-                logger.info("... already applied for %s", entry.entity_id)
-            else:
-                # An escaping exception permanently kills the runner's
-                # processing thread, stalling every later event. Log and
-                # leave the entry behind.
-                logger.exception("failed to ... for %s", entry.entity_id)
+                case {TriggerEventName}(order_id=order_id):
+                    order = self.app.do(OrderToShip(order_id))
+                    if order.address is None or order.cancelled:
+                        return None
+                    try:
+                        reference = self.book_courier(
+                            order.address,
+                            idempotency_key=f"ship:{order_id}",
+                        )
+                    except CourierRefused as exc:
+                        slice_ = Record{FailureEventName}Slice(order_id, exc.detail)
+                    else:
+                        slice_ = {CommandName}Slice(order_id, reference)
+
+    # ... the rest of `policy()` as in the template above, and beside it:
+
+    def book_courier(self, address: str, *, idempotency_key: str) -> str:
+        """Book a pickup, and return the courier's reference."""
+        raise NotImplementedError
 ```
 
-`_causation_metadata` is a module-level function, not a method — it needs nothing from
-the projection but the entry it is handed. `CORRELATION_ID_KEY` and `CAUSATION_ID_KEY`
-come from the shared `metadata.py` (Step 0); do not spell the strings out again here.
-
-**The guard is mandatory, not defensive style.** An exception escaping
-`process_event` kills the runner's processing thread for good: the subscription
-stops, `wait()` re-raises the original error, and no subsequent event is ever
-processed. A routine domain `ValueError` from the command would take down the
-whole automation.
-
-**Metadata propagation** keeps the causal chain intact exactly where no human is
-involved. `EventEnvelope.metadata` defaults to `get_metadata_from_context()` and
-`TaggedEventMapper` round-trips `metadata`/`uuid` through the store, so wrapping
-the call in `put_metadata_in_context` is sufficient — this mirrors what
-`EventSourcedProjection.process_event` does natively. `correlation_id` is carried
-forward when present (omitted when absent, so an untagged trigger is not a
-crash); `causation_id` is the **trigger event's own uuid**, naming the direct cause.
-Never take either id from a client — `causation_id` must always resolve to a real event
-in this log, and `metadata.py` sanitises the one id a client may influence.
-
-**Carry the two ids and nothing else — in particular, never a principal.** In a project
-with `auth.py` the trigger event names the caller who authenticated it, and copying that
-onto the automation's own events would assert an authentication that never took place:
-this command runs on a projection thread, with no request and no caller. The absence is
-recoverable, not lossy — `causation_id` leads a reader straight to the event that *does*
-name a principal. Assert the absence in a test, so a later well-meant copy is caught.
-
-**`_fire` takes the entry and nothing else**, and that is deliberate: recovery (Step 4a)
-fires commands with no triggering envelope in hand, so the ids have to come off the
-ledger row rather than a live event. Both call sites then pass the same thing, there is
-one source of truth, and a retry is recorded as the same causal step rather than a new
-cause. An entry whose ids are `None` yields `{}`, and `command_metadata()` in `do()`
-seeds it a fresh flow — so rows written before the ledger carried these columns degrade
-safely rather than raising.
-
-### Telemetry — wrap `process_event` in a consumer span
-
-Wrap the `match` in `process_event` in a single `consumer_span(envelope, ...)` — the
-shape is in `.build-kit/references/telemetry.md` → *Inside a `Projection`*. That one span buys the whole
-causal chain here, because `_fire` runs **inside** it: the command it issues opens its
-own span under the consumer span, and the events that command emits inherit the
-`traceparent` from the contextvar — so a trace runs trigger event → automation →
-command → emitted event, across threads and across the log. This is the payoff of the
-design; nothing further is needed to get it.
-
-Two points specific to automations:
-
-- **`_fire`'s `except` gains one branch, not a new guard.** The no-swallow rule for
-  spans governs the span around `process_event`, which must re-raise so the supervisor
-  sees the thread die. `_fire`'s broad catch is the deliberate exception to that, and it
-  stays exactly as broad: it is narrowly scoped to the command port, and the lingering
-  ledger entry *is* the signal — except when `already_applied(error)` says the command
-  already succeeded. Then there is nothing to signal: log at `info`, not `exception`,
-  skip the traceback, and **discard the entry** — that guard is the completion signal,
-  so leaving the entry behind would report outstanding work that is already done
-  (Step 4). Record a genuine failure on the current span before logging it — do not
-  widen the guard, and do not let the span's own error handling suppress what `_fire`
-  already handled.
-- **`drain()` fires with no envelope**, so those commands start a fresh *trace* — the
-  entry stores the causal ids, not a `traceparent`, and a trace orphaned by a crash may
-  already be outside the retention window anyway. Expected, not a bug to code around.
-  The `correlation_id`/`causation_id` chain survives regardless, which is the whole
-  reason the permanent ids and the sampled trace are kept separate.
+- **The call must be idempotent.** Delivery is at least once: a crash or an error after the call and before the append repeats it. Send a key the system deduplicates on, made from what identifies the work: the entity's id when it happens once per entity, as here, and `envelope.event_id` when it happens once per trigger. If the system cannot deduplicate, say so in a comment and with `npx @eventmodelers/cli info "<line>" --kind note`.
+- **Set a timeout on every request.** A call that hangs halts the automation without an error, so nothing alerts.
+- **A refusal is a result; a fault is not.** Raise a `DomainError` for the system's "no", and catch exactly that. Without a failure event, return `None` for it. Let timeouts, connection errors and 5xx answers raise.
+- **Check before calling, record after.** A rule that should prevent the call is checked in the query. Once the call has happened, the command records what happened rather than refusing it, except for a repeat.
+- **Replace `NotImplementedError` with the real request.** If nothing says how to reach the system, leave it raising, and note it with `npx @eventmodelers/cli info`. **Never return a made-up success**, which records something that did not happen.
+- **Read the system's address and credentials from the environment.** The integration suite runs the automation, so tests replace this method, and an unconfigured run must not reach the real system. A new client library is a dependency, and so a `chore:` commit of its own, as is a new variable in `compose.yaml`.
 
 ---
 
-## Step 4 — Recovery: the orphaned-entry problem
+## Step 5 — Register the automation
 
-**Guarding the command is not enough.** Read this before assembling the runner —
-it is the failure mode most easily missed.
+Two entrypoints, with the **same call**. **Edit them, never replace them**: lines this slice adds are marked `# ADD`.
 
-`add_entry` commits the entry *and its tracking position* atomically. A runner
-resumes at `gt=tracking_recorder.max_tracking_id(...)`, strictly **after** the last
-recorded position. So once `add_entry` succeeds, that trigger event is permanently
-consumed. If the command then fails, the guard swallows it, the loop moves on — and
-nothing will ever revisit that entry. It sits outstanding forever. Call this the
-**never-landed** case.
-
-A second case leaves an entry outstanding too, and looks identical from the view alone,
-but is not stuck: the command actually **succeeded** — its emitted event is already in
-the store — and the crash landed in the gap between that success and `process_event`
-running the branch that calls `remove_entry` for it. Call this the **already-applied,
-pending** case. That emitted event is still ahead of `max_tracking_id`, so once the
-subscription opens it *will* be redelivered and drain the entry exactly as it would after
-any other success.
-
-A third case is the one most easily missed, because the two above are both about
-crashes and this one is about ordinary traffic. If the trigger event is recorded
-**unconditionally** — the external route writes down every submission and lets the
-automation decide — then a resubmission for an entity whose work completed long ago
-arrives as a perfectly ordinary trigger. `process_event` takes an entry for it (there is
-no way to know it is a duplicate without asking the command), the command refuses, and
-**no redelivery is coming**: that entity's completion event was tracked when the first
-submission landed, so it sits *behind* `max_tracking_id` forever. Call this the
-**already-applied, never-arriving** case.
-
-The two already-applied cases are indistinguishable from inside `_fire`, and only one of
-them self-heals — so `_fire` must not wait for the completion event in either. Step 3's
-`already_applied` port is what makes that safe: a command's idempotency guard only
-answers after replaying the entity's own history, so a `True` answer carries the same
-proof the completion event would have. `_fire` therefore treats it as the completion
-signal and calls `discard_entry`. In the pending case that merely beats the redelivery
-to it (`remove_entry` is then a documented no-op); in the never-arriving case it is the
-only thing that ever clears the row. Leaving the entry instead does not just leak a row:
-it destroys the ledger's contract that **a lingering entry means the command did not
-land**, and every genuinely stuck entry becomes indistinguishable from it.
-
-Reversing the order does not help the never-landed case; it just trades a stuck entry for
-a lost command. Two mechanisms are needed, and they cover different windows:
-
-### 4a. `drain()` — always implement this
+### `src/snake_case({ProjectName})/main.py`
 
 ```python
-    def drain(self) -> None:
-        """
-        Re-issue commands for entries left outstanding by an earlier crash.
-
-        The retry is indistinguishable from the first attempt: the entry
-        carries the original `correlation_id` and `causation_id`, so a
-        recovered command lands in the flow that asked for it rather than in
-        one invented at restart. A retry is the same causal step, not a new
-        cause.
-        """
-        for entry in self.view.get_entries():
-            if entry.attempts > MAX_ATTEMPTS:
-                continue
-            self.view.count_attempt(entry.entity_id)
-            self._fire(entry)
-```
-
-Call it in `create_runner()` **before** constructing the runner, so it completes
-before the subscription starts. This is the baseline recovery path and the **only**
-one available when the model has no failure event.
-
-Because the supervisor restarts a dead runner by calling `create_runner()` again,
-`drain()` runs on every restart too — which is exactly right: a runner that died
-mid-`process_event` may have left an entry recorded but never commanded.
-
-### 4b. Failure events — skip this section unless the model defines one
-
-**This whole section is conditional.** If Step 1 found no failure event among the
-command's outbound dependencies, the automation is complete with `drain()` alone — go to
-Step 4c, then Step 5, and omit the failure port, the `{FailureEventName}` topic, the
-`_retry` branch, and the failure-recording slice entirely.
-
-If `slice.json` *does* list one (e.g. `"License cancellation failed"`), record it and add
-it to `topics`. The failure then returns through the same subscription and the retry
-becomes ordinary event processing — no timer, no polling, no second thread:
-
-```python
-            case {FailureEventName}(entity_id=entity_id):
-                self._retry(entity_id, tracking, envelope)
-```
-
-`_retry` looks the entry up, replaces its causal ids with the failure event's
-(`correlation_id` carried forward from `envelope.metadata`, `causation_id` set to
-`str(envelope.uuid)`), re-records it through `add_entry`, and then calls `_fire(entry)`.
-The retried command therefore names the failure event as its cause — and so does a later
-`drain()` of the same entry, since the ids now live on the row.
-
-Inject the failure recorder as a **separate optional port** with a no-op default, so the
-projection class works unchanged for models that have no such event:
-
-```python
-FailurePort = Callable[[{EntryName}, str], None]
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (  # ADD
+    {SliceName}Policy,
+)
+from snake_case({ProjectName}).health import router as health_router  # ADD: first processor only
 
 
-def _no_failure(entry: {EntryName}, reason: str) -> None:
-    """Discard the failure — the default for models with no failure event."""
-```
-
-**This adds a third parameter to the `__init__` shown in Step 3** — the same shape as the
-other two, defaulted so a model without a failure event never has to pass it:
-
-```python
-    def __init__(
-        self,
-        view: {SliceName}View,
-        command: CommandPort = _no_command,
-        already_applied: AlreadyAppliedPort = _no_already_applied,
-        failure: FailurePort = _no_failure,
-    ) -> None:
-        super().__init__(view=view)
-        self._command = command
-        self._already_applied = already_applied
-        self._failure = failure
-```
-
-`create_runner()` in Step 5 passes `failure=failure` to match; omit both the parameter and
-that argument when the model defines no failure event.
-
-Appending the failure event can itself fail, so wrap that call in its own
-`try/except` too — otherwise the recovery path becomes a new way to kill the runner.
-
-**The slice that records a failure needs a boundary that never matches.** Recording
-a failure is an observation, not a decision: the same entity may fail repeatedly. A
-DCB boundary is an append *condition*, so a selector matching prior failures makes
-the second recording raise `IntegrityError`.
-
-Give `consistency_boundary()` a selector that cannot match anything in the store: name an
-event type this slice never emits, paired with a tag value nothing is ever emitted under.
-Both halves matter — a real type with an unused tag still risks matching if another slice
-later adopts that tag, and an unused type with a real tag is the collision below.
-
-Note `Selector(types=[], tags=[...])` is **not** "no boundary" — it means "fail if
-any event with these tags exists", which is exactly the collision to avoid.
-
-### 4c. Attempt counting
-
-Carry `attempts: int = 0` on the entry and increment it on every fire. Past
-`MAX_ATTEMPTS`, stop firing and leave the entry **parked** — still visible in the
-view for inspection, rather than retried forever.
-
-The counter earns its keep on the failure-event path (4b), where a permanently failing
-command would otherwise loop indefinitely between the failure event and the retry. But
-**implement it even without a failure event**: `drain()` checks `attempts` too, so a
-crash-orphaned entry whose command fails on every restart stays parked instead of
-re-firing on each boot.
-
----
-
-## Step 5 — Assemble the runner
-
-The stock `ProjectionRunner` is unusable here for **two** independent reasons. It takes
-*classes* — `application_class`, `projection_class`, `view_class` — and constructs
-everything itself: it calls `projection_class(view=view)` with no opportunity to pass the
-command port (Step 3), and it calls `application_class(env=env)`, giving the projection a
-**private** event store. Under POPO that store is invisible to the routes that emit the
-trigger, so the automation would never fire, and the event its own command emits would
-never come back to drain the ledger.
-
-`SharedAppProjectionRunner` (in `src/snake_case({ProjectName})/projection.py`) is the
-answer to both. It subclasses `BaseProjectionRunner`, which takes an
-**already-constructed** `projection`, `app`, and `tracking_recorder` — exactly the seam an
-injected port needs — and it overrides `__exit__` to not close the application it was
-handed. Create that module if it does not exist yet; it is shared runtime, written once
-per project, never generated per slice. See `.build-kit/CLAUDE.md` → *Projection runners* for what
-it must guarantee.
-
-Building the view by hand is the one thing `ProjectionRunner` was legitimately doing for
-you. That is what the `Environment` + `InfrastructureFactory.construct` lines below are —
-not incidental plumbing, but the backend selection described in Step 3, written out
-explicitly. Naming the `Environment` after `{SliceName}Projection.name` is what activates
-the `upper_snake_case({SliceName})_PERSISTENCE_MODULE` scoping.
-
-```python
-class {SliceName}Runner(SharedAppProjectionRunner):
-    """..."""
-
-    def __init__(
-        self,
-        view: {SliceName}View,
-        app: {ProjectName}App,
-        projection: {SliceName}Projection,
-    ) -> None:
-        self.view = view
-        self.projection = projection
-        super().__init__(
-            projection=projection,
-            app=app,
-            tracking_recorder=view,
-            topics=projection.topics,
-        )
-
-
-# This view's implementations, by the persistence module that builds them.
-# Add an entry only together with the class it names.
-_VIEW_CLASSES: dict[str, type[{SliceName}View]] = {
-    "eventsourcing.popo": POPO{SliceName}View,
-}
-
-
-def create_view(
-    view_class: type[{SliceName}View] | None = None,
-    env: EnvType | None = None,
-) -> {SliceName}View:
-    """Build the {SliceName} ledger view. Called ONCE per process.
-
-    With no `view_class`, the implementation follows this view's persistence
-    module (Step 3, *Choosing the view's backend*).
-    """
-    environment = Environment(
-        {SliceName}Projection.name,
-        {**os.environ, **(env or {})},
-    )
-    if view_class is None:
-        # The same lookup the factory makes: the prefixed variable, then the
-        # bare one, then the in-memory default.
-        module = (
-            environment.get(InfrastructureFactory.PERSISTENCE_MODULE)
-            or "eventsourcing.popo"
-        )
-        try:
-            view_class = _VIEW_CLASSES[module]
-        except KeyError:
-            msg = (
-                f"{SliceName} has no view for persistence module {module!r}; set "
-                f"{environment.name.upper()}_PERSISTENCE_MODULE to one "
-                f"of {sorted(_VIEW_CLASSES)}."
+# ... inside `lifespan`:
+        with Processors(dcb_app) as processors:
+            # Each slice with a processor registers it here and in worker.py.
+            processors.add_automation(  # ADD
+                "snake_case({SliceName})",
+                {SliceName}Policy,
             )
-            raise InfrastructureFactoryError(msg) from None
-    factory: InfrastructureFactory[{SliceName}View] = (
-        InfrastructureFactory.construct(env=environment)
-    )
-    return factory.tracking_recorder(view_class)
+            yield {"dcb_app": dcb_app, "processors": processors}
 
 
-def create_runner(
-    app: {ProjectName}App,
-    view: {SliceName}View,
-) -> {SliceName}Runner:
-    """Construct a runner driving `view` from the shared application.
-
-    Safe to call repeatedly against the same view: the supervisor calls this
-    again on every restart.
-    """
-
-    def command(entry: {EntryName}) -> None:
-        app.do({CommandSliceName}Slice(...))
-
-    # Recognizes the command's own idempotency guard — match whatever
-    # exception and message {CommandSliceName}Slice actually raises for work
-    # it has already done. Omit this closure and the `already_applied=`
-    # argument below when the command has no such guard; `_no_already_applied`
-    # is the default (Step 3), and every command exception is then logged as
-    # a failure exactly as before the already-applied case (Step 4) existed —
-    # and no entry is ever discarded on the strength of a guess.
-    def already_applied(error: BaseException) -> bool:
-        return isinstance(error, ValueError) and str(error) == "..."
-
-    # `failure` and the `failure=` argument below are BOTH omitted when the
-    # model defines no failure event; `_no_failure` is the default (Step 4b).
-    def failure(entry: {EntryName}, reason: str) -> None:
-        app.do(Record{FailureEventName}Slice(..., reason=reason))
-
-    projection = {SliceName}Projection(
-        view=view,
-        command=command,
-        already_applied=already_applied,
-        failure=failure,
-    )
-    # Recover work left outstanding before the subscription resumes. The
-    # never-landed case (Step 4) needs this: that trigger event is past
-    # max_tracking_id and will never be redelivered. The already-applied,
-    # pending case does not — its emitted event is still ahead of
-    # max_tracking_id and would drain the entry on its own — but drain()
-    # retries it anyway, and `already_applied` above turns that into the
-    # discard rather than a logged failure. For an already-applied entry whose
-    # completion event is *behind* max_tracking_id, that same discard is the
-    # only thing that ever clears it.
-    projection.drain()
-    return {SliceName}Runner(view=view, app=app, projection=projection)
+# ... at the end of `create_app()`:
+    app.include_router(health_router)  # ADD: first processor only; stays last
+    return app
 ```
 
-Points that matter:
-
-- **The closure over `app` is the whole trick** — the projection reaches the write side
-  through a callable it neither owns nor can introspect. And because `app` is now the
-  *shared* application, the emitted event travels back through the same subscription,
-  which is what closes the loop drawn at the top of this file.
-- **`{SliceName}Runner` must set `self.view` itself.** `BaseProjectionRunner` only stores
-  `self._tracking_recorder`; `self.view` was a `ProjectionRunner`-only attribute.
-- **`drain()` must run before the runner is constructed** — constructing it opens the
-  subscription and starts the processing thread.
-- **`env` now scopes the view only.** The event store's `PERSISTENCE_MODULE` is
-  configured where `{ProjectName}App` is constructed, not here. Moving the view to
-  Postgres therefore means moving the write side separately — they are no longer coupled
-  through one `env` mapping.
-
-### Wiring it into the app lifespan
-
-The runner is started by the process-wide `ProjectionSupervisor` in
-`src/snake_case({ProjectName})/main.py`, which restarts it if the processing thread dies.
-
-The block below is the **body of the existing `lifespan`**, not a whole file — edit
-`main.py` in place. It already holds `create_app()` with `configure_telemetry()` and
-`instrument_app(app)` from *First-time project setup* (`.build-kit/CLAUDE.md` → step 9);
-leave both alone. If this is the project's first projection, the lifespan is still the
-`with {ProjectName}App() as dcb_app:` form — upgrading it to an `AsyncExitStack` must carry
-`instrument_recorder(dcb_app)` across, or the event store silently stops being traced.
+### `src/snake_case({ProjectName})/worker.py`
 
 ```python
-async with AsyncExitStack() as stack:
-    dcb_app = stack.enter_context({ProjectName}App())   # entered FIRST -> closed LAST
-    instrument_recorder(dcb_app)                        # AFTER construction — `recorder` is set in `__init__`
-    supervisor = ProjectionSupervisor(context_name=dcb_app.context_name)
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (  # ADD
+    {SliceName}Policy,
+)
 
-    snake_case({SliceName})_view = create_view()
-    stack.callback(snake_case({SliceName})_view.close)  # runs AFTER the supervisor stops
-    supervisor.register(
-        "snake_case({SliceName})",
-        snake_case({SliceName})_view,
-        partial(create_runner, dcb_app, snake_case({SliceName})_view),
-    )
-
-    stack.enter_context(supervisor)                     # exits BEFORE the app
-    yield {
-        "dcb_app": dcb_app,
-        "snake_case({SliceName})_view": snake_case({SliceName})_view,
-        "projection_supervisor": supervisor,
-    }
+# ... inside `main()`:
+        with Processors(dcb_app, worker=True) as processors:
+            # Each slice with a processor registers it here and in main.py.
+            processors.add_automation(  # ADD
+                "snake_case({SliceName})",
+                {SliceName}Policy,
+            )
+            while not stopped.is_set() and not processors.ended.wait(0.5):
+                pass
 ```
 
-- **`stack.enter_context`, not `enter_async_context`** — both are sync context managers.
-- **Enter order is the teardown contract.** The application goes in first so it closes
-  last; every runner stops before the store it reads from does.
-- **`stack.callback(view.close)` goes *before* the supervisor is entered**, so it runs
-  *after* the supervisor stops. The view owns a connection pool of its own —
-  `create_view()` builds a `PostgresDatastore` through its own factory, separate from
-  the one `{ProjectName}App` holds — and nothing else ever closes it. Closing it while a
-  projection thread is still writing through it would fail. A no-op on POPO, which is
-  why the leak stays invisible until the ledger is made durable.
-- **`instrument_recorder(dcb_app)` stays immediately after the application is entered**,
-  before the supervisor exists — the runners it starts read through that recorder, so
-  instrumenting later leaves the first events they process untraced.
-- **One supervisor per process**, shared with every other projection. Adding this
-  automation to an app that already has one adds a `create_view()` + `register(...)` pair
-  and one key in the yielded mapping — nothing else.
-- **`register()` before entering the supervisor**; entering is what starts the runners.
-- **The lifespan yields the view, never the runner.** The supervisor swaps runners on
-  restart, so a reference held elsewhere could point at a dead one. Automations often
-  need no route at all — yield the view anyway, because that is what the tests in Step 7
-  synchronize on.
-- **An automation with no HTTP surface still belongs in this lifespan.** Do not give it
-  its own process or its own application; the loop only closes over a shared store.
-- **If this is the project's first supervisor, add `health.py` in the same step** — the
-  `/livez` and `/readyz` routes, the lag gauge and the 503 test are all in
-  `.build-kit/CLAUDE.md` → *Supervising projections* → *The `/livez` and `/readyz`
-  routes*. An automation needs them more than a
-  view does, not less: a view at least has a route someone can notice going stale, whereas
-  a dead automation has no symptom at all until someone asks why nothing happened. Leave
-  the routes untouched if an earlier slice already added them.
-- **Count restarts here.** The supervisor is the only place that knows a runner died, so
-  increment a restart counter where it rebuilds one, and expose lag as the gauge described
-  in that same section. An automation with no route needs this more than a view does, not less:
-  without an HTTP surface, a silently dead automation has no other symptom.
+- **`Processors` decides where it runs** (ADR028): in the worker over a durable event store, in the API over an in-memory one. It builds the policy and its processor over `processor_app()`, runs them under `supervise()`, and rebuilds them after an error. The slice does none of that. Registered in `main.py` only, the automation never runs in production while every test stays green.
+- **The registered name is where the position is tracked**, and it is each automation's own. It is also the name in `/readyz`, the logs and the spans. **Renaming it starts over.**
+- **A new automation handles every trigger already recorded**, from the start of the log. If the model means only new ones, that is a rule the command or a query must enforce; ask rather than guess.
+- **Run one copy**: do not scale the `worker` service. A second copy's append fails on `IntegrityError`, so no command is recorded twice, but both make any external call.
+- **The project's first processor adds the health routes**: `src/snake_case({ProjectName})/health.py` and `tests/integration/test_health.py`, both from `.build-kit/CLAUDE.md` → *Supervising projections* → *The `/livez` and `/readyz` routes*, with the router included **last** in `create_app()`. If an earlier slice already did, leave them as they are. Then regenerate `docs/openapi.json` (*The OpenAPI spec is the source of truth*).
 
 ---
 
@@ -1003,98 +503,182 @@ async with AsyncExitStack() as stack:
 
 File: `tests/acceptance/snake_case({Context})/snake_case({SliceName})/test_snake_case({SliceName}).py`
 
-GWT cannot drive a `Projection` (see `.build-kit/CLAUDE.md`), so construct the view and
-projection directly and call `process_event` yourself. Pass a recording fake as
-the command port — no app, no runner, no thread:
+GWT cannot drive a policy (`.build-kit/CLAUDE.md` → *Testing DCB code*). Build it over a `{ProjectName}App()`, **append the trigger and its history to that application first**, and call `policy()` or `process_event` yourself: no `EventProcessor`, no background thread.
 
 ```python
-class _Recorder:
-    """Command port that records each call along with its ambient metadata."""
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
 
-    def __init__(self) -> None:
-        self.calls: list[tuple[{EntryName}, dict[str, str]]] = []
+import pytest
+from eventsourcing import IntegrityError, Tagged, TrackingInfo
+from eventsourcing.pydantic import Decision
 
-    def __call__(self, entry: {EntryName}) -> None:
-        self.calls.append((entry, get_metadata_from_context()))
-```
+from snake_case({ProjectName}).context.snake_case({Context}).events import (
+    {EmittedEventName},
+    {TriggerEventName},
+)
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (
+    {SliceName}Policy,
+)
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).slice import (
+    {CommandName}Slice,
+)
+from snake_case({ProjectName}).shared import {ProjectName}App
 
-Capturing `get_metadata_from_context()` **at call time** is what lets you assert
-on propagation; the context is unwound by the time the test body resumes.
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
-Build the pair in a fixture and drive it directly:
+# The name the processor tracks under.
+_NAME = {SliceName}Policy.default_context_name
 
-```python
+
+class _Unrelated(Decision):
+    """An event this automation does not react to."""
+
+
 @pytest.fixture
-def recorder() -> _Recorder:
-    """Return a command port that records its calls."""
-    return _Recorder()
+def app() -> Iterator[{ProjectName}App]:
+    """Provide an application over an empty store."""
+    with {ProjectName}App() as app:
+        yield app
 
 
 @pytest.fixture
-def projection(recorder: _Recorder) -> {SliceName}Projection:
-    """Return a projection over a fresh in-memory view."""
-    return {SliceName}Projection(view=POPO{SliceName}View(), command=recorder)
+def policy(app: {ProjectName}App) -> {SliceName}Policy:
+    """Provide the automation's policy."""
+    return {SliceName}Policy(app)
 
 
-def test_trigger_fires_the_command(
-    projection: {SliceName}Projection, recorder: _Recorder,
-) -> None:
-    """The trigger records an entry and fires the command."""
-    envelope = TaggedEvent(
-        decision={TriggerEventName}(entity_id="a", field="value"),
-        tags=["{{entity_kind}}:a"],
+@pytest.fixture
+def order_id() -> UUID:
+    """Provide the id of the order under test."""
+    return uuid4()
+
+
+@pytest.fixture
+def trigger(app: {ProjectName}App, order_id: UUID) -> Tagged[Decision]:
+    """Provide a recorded trigger."""
+    envelope = Tagged(
+        decision={TriggerEventName}(order_id=order_id),
+        tags=[f"order:{order_id}"],
         metadata={"correlation_id": "corr-1"},
     )
-    projection.process_event(envelope, Tracking("upstream", 1))
-
-    entry, metadata = recorder.calls[0]
-    assert entry.entity_id == "a"
-    assert metadata["causation_id"] == str(envelope.uuid)
-    assert metadata["correlation_id"] == "corr-1"
-    assert projection.view.get_entries() == [entry]
+    app.events.append([envelope])
+    return envelope
 
 
-def test_emitted_event_drains_the_entry(projection: {SliceName}Projection) -> None:
-    """The event the command emits removes the outstanding entry."""
-    projection.process_event(
-        TaggedEvent(
-            decision={TriggerEventName}(entity_id="a", field="value"),
-            tags=["{{entity_kind}}:a"],
-        ),
-        Tracking("upstream", 1),
+@pytest.fixture
+def shipped(app: {ProjectName}App, order_id: UUID) -> None:
+    """Record that the order is already shipped."""
+    decision = {EmittedEventName}(order_id=order_id)
+    app.events.append([Tagged(decision=decision, tags=[f"order:{order_id}"])])
+
+
+def test_snake_case({SliceName})_issues_the_command(
+    policy: {SliceName}Policy,
+    trigger: Tagged[Decision],
+    order_id: UUID,
+) -> None:
+    """The returned slice holds the command's events."""
+    slice_ = policy.policy(trigger)
+
+    assert slice_ is not None
+    (recorded,) = slice_.collect_triggered_events()
+    assert recorded.decision == {EmittedEventName}(order_id=order_id)
+    assert recorded.tags == [f"order:{order_id}"]
+    assert recorded.metadata["created_at"]
+
+
+def test_snake_case({SliceName})_records_the_events_and_the_position(
+    app: {ProjectName}App,
+    policy: {SliceName}Policy,
+    trigger: Tagged[Decision],
+    order_id: UUID,
+) -> None:
+    """Processing a trigger appends the events and tracks the position."""
+    head = app.recorder.head()
+
+    policy.process_event(trigger, TrackingInfo(_NAME, 1))
+
+    (recorded,) = app.events.read(after=head)
+    assert recorded.decision == {EmittedEventName}(order_id=order_id)
+    assert app.recorder.max_tracked_position(_NAME) == 1
+
+
+def test_snake_case({SliceName})_appends_events_and_position_together(
+    app: {ProjectName}App,
+    policy: {SliceName}Policy,
+    trigger: Tagged[Decision],
+) -> None:
+    """A refused position takes the command's events with it."""
+    app.recorder.insert_tracking_info(TrackingInfo(_NAME, 1))  # Already handled.
+    head = app.recorder.head()
+
+    with pytest.raises(IntegrityError):
+        policy.process_event(trigger, TrackingInfo(_NAME, 1))
+
+    assert app.recorder.head() == head
+
+
+@pytest.mark.usefixtures("shipped")
+def test_snake_case({SliceName})_records_nothing_for_a_shipped_order(
+    app: {ProjectName}App,
+    policy: {SliceName}Policy,
+    trigger: Tagged[Decision],
+) -> None:
+    """A refusal advances the position and records no event."""
+    head = app.recorder.head()
+
+    policy.process_event(trigger, TrackingInfo(_NAME, 1))
+
+    assert app.recorder.head() == head
+    assert app.recorder.max_tracked_position(_NAME) == 1
+
+
+def test_snake_case({SliceName})_ignores_other_events(
+    app: {ProjectName}App,
+    policy: {SliceName}Policy,
+) -> None:
+    """An event of another type only advances the position."""
+    policy.process_event(
+        Tagged(decision=_Unrelated(), tags=[]),
+        TrackingInfo(_NAME, 1),
     )
-    projection.process_event(
-        TaggedEvent(
-            decision={EmittedEventName}(entity_id="a"),
-            tags=["{{entity_kind}}:a"],
-        ),
-        Tracking("upstream", 2),
-    )
-    assert projection.view.get_entries() == []
+
+    assert app.recorder.head() is None
+    assert app.recorder.max_tracked_position(_NAME) == 1
+
+
+def test_snake_case({SliceName})_stops_on_an_unexpected_error(
+    app: {ProjectName}App,
+    policy: {SliceName}Policy,
+    trigger: Tagged[Decision],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The error escapes and the position stays, so the trigger comes again."""
+
+    def fail(_: {CommandName}Slice) -> None:
+        raise ConnectionError
+
+    monkeypatch.setattr({CommandName}Slice, "execute", fail)
+    head = app.recorder.head()
+
+    with pytest.raises(ConnectionError):
+        policy.process_event(trigger, TrackingInfo(_NAME, 1))
+
+    assert app.recorder.head() == head
+    assert app.recorder.max_tracked_position(_NAME) is None
 ```
 
-Cover, in the same style:
-- the **entry itself** stores `correlation_id` and `causation_id`, and the metadata `_fire` used equals exactly those two — that is what `drain()` later recovers from
-- a trigger with no `correlation_id` still fires cleanly, carrying `causation_id` alone
-- **a command that raises does not propagate**, and leaves the entry in place
-- `drain()` re-fires an entry seeded straight into the view (the orphan case) **under that entry's own causal ids**, fires an entry with no stored ids under `{}` rather than raising, skips one already past `MAX_ATTEMPTS`, and is a no-op on a clean view
-- when a failure event exists: the failure port is called on failure, the failure event drives another attempt, attempts stop at `MAX_ATTEMPTS`, and the exhausted entry stays parked
+Besides these:
 
-### Acceptance-test notes
+- **One test for each specification.** A scenario about the command's rules may also use GWT on the command slice: `given(*history).when({CommandName}Slice(order_id)).then(expected)`.
+- **A failure event**: the refusal records it and advances the position, and a second trigger records a second one.
+- **A creating command**: a second trigger for the same work creates nothing.
+- **A query**: each case that returns `None`.
+- **An external call**: replace the method with `monkeypatch.setattr({SliceName}Policy, "book_courier", fake)`, in every test that reaches it. Assert what the command records from the result, the refusal, and that a trigger handled again after an error sends the **same key**. The unexpected error is then one the call raises.
 
-- **Use strictly increasing `Tracking` notification ids** — pick any
-  `context_name` string (consistent within a test) and never reuse an id; reuse
-  raises `IntegrityError` from `_assert_tracking_uniqueness`.
-- **Always test against `POPO{SliceName}View`,** even when the slice also ships a
-  Postgres implementation. It needs no configuration, no server, and no cleanup.
-  The behaviour under test is the projection's dispatch logic, which is
-  backend-independent by construction.
-- **This bypasses `topics` filtering entirely.** Calling `process_event` directly
-  means the test is responsible for only sending events the projection is meant
-  to handle. A test asserting the projection *ignores* an unrelated event type is
-  still valid and useful — send a `TaggedEvent` for a type not in the `match`,
-  and assert `view.max_tracking_id(...)` still advanced (proving the `case _:`
-  branch tracked it) while the entries stayed unaffected.
+**`process_event` alone sets no `correlation_id` from the trigger and no `causation_id`**; the processor does. Prove propagation in Step 7.
 
 ---
 
@@ -1102,320 +686,114 @@ Cover, in the same style:
 
 File: `tests/integration/snake_case({Context})/test_snake_case({SliceName}).py`
 
-Seed history as **raw `TaggedEvent`s** through the **shared application** — never by
-driving another slice, and never through a privately-constructed one. The runner
-subscribes to the application the lifespan opened, so that is the only store whose
-appends it can see.
-
-If the project has an HTTP surface, take both the app and the view from the real
-`create_app()`'s lifespan state via the shared `client` fixture (see `.build-kit/CLAUDE.md` →
-*Test layout*):
+These run the automation as the application does. The shared `client` fixture runs the lifespan, which starts the processor over the in-memory store. Seed raw `Tagged` events through `dcb_app`, and **wait on the event store's recorder** under the registered name. The command's events land in the same append as that position, so they are there once the wait returns.
 
 ```python
-@pytest.fixture
-def dcb_app(client: TestClient) -> {ProjectName}App:
-    """Return the application opened by the real app's lifespan."""
-    return client.app_state["dcb_app"]
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+import pytest
+from eventsourcing import Tagged
+
+from snake_case({ProjectName}).context.snake_case({Context}).events import (
+    {EmittedEventName},
+    {TriggerEventName},
+)
+
+if TYPE_CHECKING:
+    from eventsourcing.pydantic import Decision
+
+    from snake_case({ProjectName}).shared import {ProjectName}App
+
+# The name registered in main.py and worker.py.
+_NAME = "snake_case({SliceName})"
 
 
 @pytest.fixture
-def view(client: TestClient) -> {SliceName}View:
-    """Return the ledger view built by the projection lifespan."""
-    return client.app_state["snake_case({SliceName})_view"]
-```
-
-Otherwise build the same three objects the lifespan would, in the same order:
-
-```python
-@pytest.fixture
-def dcb_app() -> Iterator[{ProjectName}App]:
-    """Open one application, closed after every runner that reads from it."""
-    with {ProjectName}App() as app:
-        yield app
+def order_id() -> UUID:
+    """Provide the id of the order under test."""
+    return uuid4()
 
 
 @pytest.fixture
-def view() -> {SliceName}View:
-    """Build the ledger view once; runners come and go over it."""
-    return create_view()
+def trigger(dcb_app: {ProjectName}App, order_id: UUID) -> Tagged[Decision]:
+    """Seed the trigger, and wait for the automation to handle it."""
+    envelope = Tagged(
+        decision={TriggerEventName}(order_id=order_id),
+        tags=[f"order:{order_id}"],
+        metadata={"correlation_id": "corr-1", "principal_id": "someone"},
+    )
+    position = dcb_app.events.append([envelope])
+    dcb_app.recorder.wait_for_tracked_position(_NAME, position, timeout=5)
+    return envelope
 
 
-@pytest.fixture
-def runner(
-    dcb_app: {ProjectName}App, view: {SliceName}View,
-) -> Iterator[{SliceName}Runner]:
-    """Run the automation for the duration of one test."""
-    with create_runner(dcb_app, view) as started:
-        yield started
-```
-
-Fixture teardown is LIFO by dependency, so `runner` exits before `dcb_app` — the same
-ordering the lifespan's `AsyncExitStack` enforces in production.
-
-The seeding fixture then appends through the app and waits on the **view**:
-
-```python
-@pytest.fixture
-def trigger(
+def test_snake_case({SliceName})_reacts_to_the_trigger(
     dcb_app: {ProjectName}App,
-    view: {SliceName}View,
-    runner: {SliceName}Runner,
-    entity_id: str,
-) -> TaggedEvent[Decision]:
-    """Seed the trigger event and wait for the automation to settle."""
-    seed = TaggedEvent(
-        decision={TriggerEventName}(entity_id=entity_id, field="value"),
-        tags=[f"{{entity_kind}}:{entity_id}"],
-        metadata={"correlation_id": "corr-1"},
-    )
-    position = dcb_app.events.append(events=[seed])
-    view.wait(
-        context_name=dcb_app.context_name,
-        notification_id=position + 1,
-        timeout=5,
-    )
-    return seed
-```
-
-**Wait on the view, not the runner.** `TrackingRecorder.wait`'s `interrupt` argument is
-optional, so the view synchronizes on its own — which matches production, where the
-supervisor keeps runners private. The `runner` fixture still appears in the signature:
-it is what must be *running* for the wait to ever succeed, even though nothing calls it.
-
-Three things reliably bite:
-
-**Wait one position past the seed.** `append()` returns the position of the event
-it wrote; the automation appends its own event immediately after, so
-`position + 1` covers the full feedback loop and the assertions see a settled
-view. Never `time.sleep`.
-
-**Tag the seed for the command's boundary.** The seed must carry every tag the
-command slice's `consistency_boundary()` selects on. If the selector's tags are
-not a subset of the trigger's tags, the replay misses the event and the command
-runs against a history in which it never happened.
-
-**Set `metadata` on the seed to test propagation.** `metadata` and `uuid`
-round-trip through the store, so a seeded `correlation_id` is what the
-projection reads back — and `seed.uuid` is the value the emitted event's
-`causation_id` must equal. Returning the whole `TaggedEvent` from the fixture is
-what makes that assertion possible:
-
-```python
-def test_carries_causation(dcb_app, trigger) -> None:
-    """The command names the trigger as its cause."""
-    emitted = ...  # read the appended event back off dcb_app.events.read()
-    assert emitted.metadata["causation_id"] == str(trigger.uuid)
-    assert emitted.metadata["correlation_id"] == "corr-1"
-```
-
-Seeding is unconditional — `append()` builds a DCB append condition only when
-`cb`/`after` is given — so repeated seeds into the same entity's tags all
-succeed. That is what removes the need for a test-only seeding `Slice`, its
-hand-scoped `consistency_boundary()`, and the `execute()`-before-`save()` step
-that a `Slice`-based seed would require.
-
-Also assert here that entities are handled independently — GWT cannot prove
-cross-entity isolation.
-
-**Prove the recovery paths against real infrastructure too.** This test applies to
-every automation, and it is the one case that must **not** use the `runner`
-fixture: it needs to consume the position *before* any runner exists, then start
-one — so it depends on `dcb_app` and `view` only.
-
-```python
-def test_drain_recovers_an_orphaned_entry(
-    dcb_app: {ProjectName}App, view: {SliceName}View, entity_id: str,
+    trigger: Tagged[Decision],
+    order_id: UUID,
 ) -> None:
-    """An entry left outstanding by a crash is re-fired on restart."""
-    position = dcb_app.events.append(
-        events=[
-            TaggedEvent(
-                decision={TriggerEventName}(entity_id=entity_id, field="value"),
-                tags=[f"{{entity_kind}}:{entity_id}"],
-            ),
-        ],
-    )
-    # A crashed run: entry and tracking committed, command never landed.
-    view.add_entry(
-        {EntryName}(entity_id=entity_id, field="value"),
-        Tracking(dcb_app.context_name, position),
-    )
+    """The command's event follows from the trigger."""
+    _, recorded = dcb_app.events.read()
 
-    # create_runner() drains before subscribing, exactly as on a supervisor restart.
-    with create_runner(dcb_app, view):
-        view.wait(
-            context_name=dcb_app.context_name,
-            notification_id=position + 1,
-            timeout=5,
-        )
-        assert view.get_entries() == []
+    assert recorded.decision == {EmittedEventName}(order_id=order_id)
+    assert recorded.metadata["causation_id"] == str(trigger.event_id)
+    assert recorded.metadata["correlation_id"] == "corr-1"
+    assert recorded.metadata["created_at"]
+    assert "principal_id" not in recorded.metadata
 ```
 
-This is also the test that proves a **supervisor restart** recovers correctly: the
-restart path is precisely "call `create_runner(app, view)` again over the same view",
-and the fresh runner resumes at `max_tracking_id` rather than replaying from zero.
-
-The test above is the never-landed case. Write a second one for the already-applied case
-(Step 4a) — it needs `import logging` alongside `pytest` for `caplog`:
-
-```python
-def test_drain_retries_an_already_applied_entry_without_failing(
-    dcb_app: {ProjectName}App,
-    view: {SliceName}View,
-    entity_id: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """drain()'s retry of an already-applied entry is not logged as a failure."""
-    position = dcb_app.events.append(
-        events=[
-            TaggedEvent(
-                decision={TriggerEventName}(entity_id=entity_id, field="value"),
-                tags=[f"{{entity_kind}}:{entity_id}"],
-            ),
-        ],
-    )
-    # A crashed run: entry and tracking committed at the trigger's position —
-    # but this time the command DID succeed. Its emitted event is already in
-    # the store, just never tracked, because the crash landed before
-    # process_event's {EmittedEventName} branch ran.
-    view.add_entry(
-        {EntryName}(entity_id=entity_id, field="value"),
-        Tracking(dcb_app.context_name, position),
-    )
-    dcb_app.events.append(
-        events=[
-            TaggedEvent(
-                decision={EmittedEventName}(entity_id=entity_id),
-                tags=[f"{{entity_kind}}:{entity_id}"],
-            ),
-        ],
-    )
-
-    # drain() re-fires the command and hits its own idempotency guard; the
-    # already_applied port (Step 3) is what keeps that from being logged as a
-    # failure and discards the entry on the spot. The emitted event appended
-    # above would remove it too, once redelivered — this is the one case where
-    # both paths work, which is why the never-arriving case needs its own test.
-    with caplog.at_level(logging.ERROR), create_runner(dcb_app, view):
-        view.wait(
-            context_name=dcb_app.context_name,
-            notification_id=position + 1,
-            timeout=5,
-        )
-        assert view.get_entries() == []
-    assert caplog.records == []
-```
-
-This test only proves something if `{CommandSliceName}Slice` actually raises on a
-repeat, which any command with a consistency boundary and a "this already happened"
-check does. A command with no such guard has no already-applied case to distinguish —
-omit the `already_applied` port (Step 3) and this test along with it.
-
-**Add a second test for the never-arriving case** whenever the trigger event is recorded
-unconditionally. Seed a trigger, let it complete, then seed a *second* trigger for the
-same entity and assert the ledger ends up empty and the command emitted nothing the
-second time. It is the discard in `_fire`, not a redelivery, that has to clear it — the
-test above cannot tell the two apart, because there both paths lead to an empty view.
-Synchronise on a **later** event's position, not the duplicate's own: `add_entry` writes
-the duplicate's position *before* the command runs, so waiting on it can observe the
-entry in the window before the discard. Appending one unrelated in-topic event as a
-barrier is enough — events are processed in order.
-
-**Seeding into a live runner's view raises `IntegrityError`.** The subscription
-processes that same event and calls `add_entry` with the same `Tracking`, so
-whichever write loses the race trips `_assert_tracking_uniqueness` — on the
-background thread, surfacing later out of `wait()` rather than at the call. The
-ordering above is also the more faithful simulation: a crash consumes the
-position *before* the process restarts, which is exactly why `drain()` has to run
-before the runner is constructed (Step 5).
-
-For the retry loop — **only when the model has a failure event** — run a persistently
-failing command under a real runner and wait for `position + MAX_ATTEMPTS`, since each
-attempt appends one failure event.
-
-**Prove the loop actually closes over a shared store.** Drive the HTTP route that emits
-the trigger, then assert the automation's command landed — read the emitted event back
-off `dcb_app.events.read()`, or check the ledger drained. A privately-constructed
-application passes every seeded-event test above and fails this one, which is why it is
-worth writing.
+- **Wait only for the position of a trigger.** The processor is never sent an event outside `topics`, so waiting for one raises `TimeoutError`.
+- **A wait that times out usually means the processor stopped.** Read the captured log for its error.
+- **Seed through `dcb_app`, never by driving another slice.** If the trigger has a route of its own, add one test that calls it and waits for the position in its response header, which proves the two slices meet.
+- **Never write into a running processor's view from the test thread.** For an automation that is its position: never call `insert_tracking_info` or `process_event` under its name while the lifespan runs.
+- **Two entities are handled independently.** Seed a second trigger and assert that each got its own command; GWT cannot show that.
+- **Run the whole integration suite.** The automation now runs in every integration test, so another slice's test that records this trigger and counts all events can see this one's too. Fix such a test in a commit of its own.
 
 ---
 
 ## Files to create
 
 ```
+docs/
+    openapi.json                                          # REGENERATED, only with the project's first processor
 src/snake_case({ProjectName})/
-    projection.py                     # SHARED RUNTIME — SharedAppProjectionRunner + ProjectionSupervisor (create ONLY if absent; never per-slice)
-    main.py                           # EDITED, not created — view, supervisor registration, and health.py's router if this is the first supervisor
-    health.py                         # SHARED RUNTIME — /livez + /readyz; create ONLY if this slice registers the project's first supervisor
-
-src/snake_case({ProjectName})/shared/
-    metadata.py                       # SHARED RUNTIME — verified in Step 0; supplies the causal id keys, never written per-slice
-    telemetry.py                      # SHARED RUNTIME — verified in Step 0; supplies `consumer_span`, never written per-slice
-
+    main.py                                               # EDITED: registration
+    worker.py                                             # EDITED: registration
+    health.py                                             # SHARED RUNTIME: /livez + /readyz; create ONLY with the project's first processor
+src/snake_case({ProjectName})/context/snake_case({Context})/
+    events.py                                             # shared event Decisions (add new types; do not remove existing ones)
 src/snake_case({ProjectName})/context/snake_case({Context})/slice/
-    __init__.py                       # created by the context's first slice: header + one-line docstring
-
+    __init__.py                                           # created by the context's first slice: header + one-line docstring
 src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/
-    __init__.py
-    projection.py                     # view, projection, runner, create_view, create_runner
-    slice.py                          # only if the model defines a failure event
-
-tests/unit/
-    test_projection.py                # SHARED RUNTIME — the upgrade tripwire; create alongside projection.py, never per-slice
-
+    __init__.py                                           # package marker
+    slice.py                                              # the command, its errors, any failure command and query
+    projection.py                                         # the policy, and any external call
 tests/acceptance/snake_case({Context})/snake_case({SliceName})/
-    test_snake_case({SliceName}).py   # direct process_event calls, fake ports, drain()
-
+    test_snake_case({SliceName}).py                       # the policy, called directly
+tests/integration/
+    test_health.py                                        # create ONLY with health.py
 tests/integration/snake_case({Context})/
-    test_snake_case({SliceName}).py   # shared app, seeded events, wait() on the view, recovery
+    test_snake_case({SliceName}).py                       # real create_app(), seeded events, wait on the recorder
 ```
 
 No `routes.py`. No `__init__.py` under `tests/`.
-
-`src/snake_case({ProjectName})/projection.py` is **shared runtime, not generated per
-slice** — it holds the one hand-written `__exit__` override that couples to private
-`BaseProjectionRunner` attributes, plus the supervisor every projection registers with.
-If it already exists, import from it and change nothing.
-
-The command slice under
-`src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({CommandSliceName})/` is
-**not** listed here — it is build-state-change's artifact (Step 2), with its own tests.
 
 ---
 
 ## Checklist
 
-- [ ] `Projection.name` set explicitly (it scopes env vars and table names)
-- [ ] `topics` includes **both** the trigger event and the event the command emits
-- [ ] The command port is injected via `__init__`, with a no-op default
-- [ ] `add_entry(..., tracking)` runs **before** the command is fired
-- [ ] Every `process_event` branch persists tracking, including `case _:`
-- [ ] The command call is wrapped in `try/except Exception` + `logger.exception(...)`
-- [ ] `_fire` takes the entry alone and derives its metadata via `_causation_metadata(entry)`; no call site passes a `dict`
-- [ ] The entry carries `correlation_id` and `causation_id` (nullable), populated on the trigger and persisted by every view implementation — including the Postgres `CREATE TABLE`, the `INSERT`'s `DO UPDATE SET`, and the `SELECT`
-- [ ] `drain()` implemented, and called in `create_runner()` **before** the runner is constructed
-- [ ] `{SliceName}Runner` subclasses `SharedAppProjectionRunner`, and sets `self.view` itself
-- [ ] `src/snake_case({ProjectName})/projection.py` exists (created only if absent — never per-slice)
-- [ ] `tests/unit/test_projection.py` asserts the runner's `__exit__` never calls `app.close()`, and that assertion was watched to fail against a deliberately reintroduced close
-- [ ] `create_view()` and `create_runner(app, view)` are separate; the runner never constructs a `DcbApplication`
-- [ ] `create_runner(app, view)` is safe to call repeatedly over the same view — that is the supervisor's restart path
-- [ ] The lifespan enters the application **first** and the supervisor after it, both via `stack.enter_context`, and yields the view (never the runner)
-- [ ] Entries carry `attempts`; firing stops past `MAX_ATTEMPTS` and the entry stays parked
-- [ ] `get_entries()` takes no argument and returns copies, so callers cannot mutate view state
-- [ ] `add_entry` / `remove_entry` write the entry and its `Tracking` in one atomic step
-- [ ] `discard_entry` and `count_attempt` take **no** `Tracking`, and the two deleting methods share one private helper on the Postgres view
-- [ ] `create_view()` picks the view class from `_VIEW_CLASSES` by the view's own persistence module, and `_VIEW_CLASSES` lists only implementations that exist (POPO unless durability was asked for)
-- [ ] If the model has a failure event: it is in `topics`, injected as a separate optional port, its recording is itself guarded, and its slice's boundary can never match
-- [ ] If the model has **no** failure event: no failure port, no third topic, no `_retry` branch — `drain()` alone is the recovery path
-- [ ] `correlation_id` carried forward (omitted if absent); `causation_id` set to `str(envelope.uuid)` — never taken from a client
-- [ ] Acceptance tests call `process_event` directly with strictly increasing tracking ids
-- [ ] Integration tests seed raw `TaggedEvent`s through the **shared** application, and `view.wait(context_name=..., notification_id=position + 1, ...)` rather than sleeping
-- [ ] The seeded event carries every tag the command slice's boundary selects on
-- [ ] The `drain()` recovery test builds its own view and app, consuming the position **before** any runner is constructed
-- [ ] If the command has an idempotency guard, `already_applied` is injected in `create_runner()` and a test proves `drain()`'s retry of an already-applied entry logs no failure (`caplog` at `ERROR`) and leaves no entry behind — `_fire` discards it rather than waiting for the emitted event
-- [ ] If the trigger event is recorded unconditionally, a test proves a duplicate trigger for completed work leaves the ledger empty, synchronised on a later event's position than the duplicate's own
-- [ ] No `routes.py` created (automations are not exposed via HTTP) — `health.py` is the one exception, and it is operational, not this slice's surface
-- [ ] `health.py` exists with `/livez` and `/readyz`, its router is `include_router`'d last in `create_app()`, and its 503 path has an integration test; added here if this slice registered the project's first supervisor, left untouched if an earlier one did
-- [ ] Step 0 ran: `shared/api.py`, `shared/command.py`, `shared/metadata.py`, `shared/telemetry.py`, `shared/application.py`, `main.py`, `projection.py` and `tests/unit/test_projection.py` all exist, and anything created there was committed as a `chore:` before this slice
-- [ ] `process_event`'s `match` is wrapped in one `consumer_span(envelope, ...)` that re-raises, and `_fire`'s broad guard stays narrowly scoped to the command port — its already-applied branch logs at `info`, everything else still at `exception`
+- [ ] Step 0 ran, and anything it created was committed as a `chore:` before the slice
+- [ ] The command slice is in this slice's package, a plain `CommandSlice` with no idempotency key
+- [ ] The trigger is an event of this slice's own context
+- [ ] `policy()` returns the executed slice or `None`, and never calls `do()` or `save()` for a command
+- [ ] Every command slice is advanced before it executes
+- [ ] `execute()` runs inside `command_metadata()` and `command_span`, and `consumer_span` wraps `policy()`
+- [ ] `application_class = {ProjectName}App`
+- [ ] Only domain refusals are caught
+- [ ] A creating command's boundary selects by the trigger's ids, and `policy()` mints the new id
+- [ ] An external call is idempotent, has a timeout, and never fakes success
+- [ ] `add_automation` is in **both** `main.py` and `worker.py`, under this automation's own name
+- [ ] The first processor also added `health.py`, its router last, and `test_health.py`
+- [ ] Acceptance tests show the events and the position landing in one append, and an unexpected error leaving the position unwritten
+- [ ] Integration tests wait on `dcb_app.recorder`, and assert `causation_id == str(trigger.event_id)`

@@ -250,11 +250,15 @@ def create_app() -> FastAPI:
 
 ### Inside an automation's policy
 
-Nothing to write. The library's `EventProcessor` sets `correlation_id` from the trigger
+`policy()` runs its command's `execute()` inside `command_metadata()`, as
+`{ProjectName}App.do` does for a route, because the processor saves the slice itself and
+never calls `do()`. The library's `EventProcessor` sets `correlation_id` from the trigger
 event and `causation_id` to the trigger's `event_id` while the policy handles it, so the
-events an automation records join the trigger's flow. A trigger without a
-`correlation_id` passes on neither. The processor does not set `created_at`, which only
-`command_metadata()` seeds.
+events an automation records join the trigger's flow, and `command_metadata()` keeps that
+`correlation_id`. A trigger without a `correlation_id` passes on neither, and
+`command_metadata()` then mints a fresh one. The processor does not set `created_at`,
+which only `command_metadata()` seeds. The policy template is in the `build-automation`
+skill.
 
 ---
 
