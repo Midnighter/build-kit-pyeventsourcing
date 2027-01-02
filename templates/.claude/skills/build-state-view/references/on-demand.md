@@ -7,7 +7,7 @@ this approach.
 The projection is expressed as an `eventsourcing.pydantic.Slice` subclass whose
 `execute()` is a no-op — the slice exists purely so its `consistency_boundary()`
 selector drives the replay. The route constructs the view and hands it to **the
-project's one central application**, `{ProjectName}App` in `src/snake_case({ProjectName})/application.py`,
+project's one central application**, `{ProjectName}App` in `src/snake_case({ProjectName})/shared/application.py`,
 which replays it and returns it. A slice never defines an application of its own —
 see **Key patterns**.
 
@@ -25,7 +25,7 @@ Response model
 
 ## Step 3 — Create `projection.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
 
 Pick the consistency boundary tags first — see *Consistency boundary tags* in
 `SKILL.md`. For a single-entity read model, `tags=[]` is almost never right.
@@ -34,7 +34,7 @@ Pick the consistency boundary tags first — see *Consistency boundary tags* in
 from eventsourcing.domain import event
 from eventsourcing.pydantic import Selector, Slice
 
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
 
 
 class {SliceName}View(Slice):
@@ -93,21 +93,22 @@ events are already filtered to that entity, so a handful of plain attributes on
 
 ## Step 4 — Create `routes.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
 
 ```python
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 
-from snake_case({ProjectName}).api import ApiModel
-from snake_case({ProjectName}).application import {ProjectName}App, get_application
-from snake_case({ProjectName}).auth import require_dog_owner_self  # the slice's actor rule
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
-from snake_case({ProjectName}).view import (
+from snake_case({ProjectName}).shared import require_dog_owner_self  # the slice's actor rule
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
+from snake_case({ProjectName}).shared import (
     NOT_FOUND_RESPONSE,
     VIEW_RESPONSES,
+    ApiModel,
     PositionAtLeast,
+    {ProjectName}App,
+    get_application,
     is_behind,
     too_early,
     view_headers,
@@ -214,8 +215,8 @@ attributes.
 from eventsourcing.dcb.gwt import given
 from eventsourcing.domain import TaggedEvent
 
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import {SliceName}View
 
 # Reuse the same values for the entity id: the tag on `given()` events must
 # fall inside the view's consistency boundary or `when()` will not see them.
@@ -385,7 +386,7 @@ fixture stays anonymous so each test names the actor it speaks for.
 `include_router` line inside `create_app()`:
 
 ```python
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).routes import (
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).routes import (
     router as snake_case({SliceName})_router,
 )
 
@@ -395,7 +396,7 @@ def create_app() -> FastAPI:
 ```
 
 Those two lines are the only per-slice change to `main.py` — the `lifespan` is
-**not** touched, and `src/snake_case({ProjectName})/application.py` is never edited at all.
+**not** touched, and `src/snake_case({ProjectName})/shared/application.py` is never edited at all.
 
 **Append the line to the end of the block; do not reorder the existing ones.**
 Starlette serves the first route whose pattern fully matches, so a path parameter
@@ -441,16 +442,17 @@ docs/
     openapi.json                                          # REGENERATED, not hand-written
 src/snake_case({ProjectName})/
     main.py                                               # EDITED, not created — one import + one include_router line
+src/snake_case({ProjectName})/shared/
     api.py                                                # SHARED RUNTIME — verified in Step 0; ApiModel, the base of the response model
     metadata.py                                           # SHARED RUNTIME — verified in Step 0; this slice type adds nothing to it
     telemetry.py                                          # SHARED RUNTIME — verified in Step 0; this slice type adds nothing to it
     application.py                                        # SHARED RUNTIME — verified in Step 0; NOT edited by a slice
     view.py                                               # SHARED RUNTIME — verified in Step 0; the position helpers routes.py imports
-src/snake_case({ProjectName})/snake_case({Context})/
+src/snake_case({ProjectName})/context/snake_case({Context})/
     events.py                                             # shared event Decisions (add new types here; do not remove existing ones)
-src/snake_case({ProjectName})/snake_case({Context})/slice/
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/
     __init__.py                                           # created by the context's first slice: header + one-line docstring
-src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py                                           # package marker
     projection.py                                         # View Slice ONLY — no application class
     routes.py                                             # FastAPI router with GET endpoint

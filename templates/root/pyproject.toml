@@ -46,7 +46,7 @@ telemetry = [
 ]
 
 [dependency-groups]
-style = ["pydoclint", "ruff"]
+style = ["pydoclint ==0.13.0", "ruff ==0.17.8"]
 types = ["pyrefly ==1.5.3"]
 architecture = ["import-linter ==2.18"]
 docs = [
@@ -112,7 +112,6 @@ exclude = ["src/TODO/_version.py"]
 "__init__.py" = [
     "E401", # 'Multiple imports on one line'
     "E402", # 'Module level import not at top of file'
-    "F401", # 'Imported but unused'
     "I001", # 'Import block is un-sorted or un-formatted' ignored because we may have to import in a particular, not-alphabetical order.
 ]
 "tests/**/*.py" = [
@@ -138,15 +137,43 @@ root_package = "TODO"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Vertical slices must be strictly independent."
+name = "Bounded contexts must be independent."
 type = "independence"
-modules = ["TODO.*.slice.*"]
+modules = ["TODO.context.*"]
 
 [[tool.importlinter.contracts]]
-name = "The entrypoints may depend on everything else, but not vice versa."
+name = "Vertical slices must be strictly independent."
+type = "independence"
+modules = ["TODO.context.*.slice.*"]
+
+[[tool.importlinter.contracts]]
+name = "Only the entrypoints wire slices together."
 type = "protected"
-protected_modules = ["TODO.health", "TODO.main", "TODO.worker"]
-allowed_importers = ["TODO.health", "TODO.main", "TODO.worker"]
+protected_modules = ["TODO.context.*.slice"]
+allowed_importers = ["TODO.main", "TODO.worker"]
+
+[[tool.importlinter.contracts]]
+name = "Entrypoints, contexts and shared code form layers."
+type = "layers"
+containers = ["TODO"]
+exhaustive = true
+layers = ["main | worker", "(health)", "context", "shared"]
+# hatch-vcs writes `_version.py` into the package when the project is installed.
+exhaustive_ignores = ["_version"]
+
+[[tool.importlinter.contracts]]
+name = "Everything outside shared imports it through the package."
+type = "protected"
+protected_modules = ["TODO.shared.*"]
+allowed_importers = ["TODO.shared"]
+
+[[tool.importlinter.contracts]]
+name = "Shared modules import their siblings, never the shared package."
+type = "forbidden"
+source_modules = ["TODO.shared.*"]
+forbidden_modules = ["TODO.shared"]
+as_packages = false
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 name = "Sibling modules must not import each other in a cycle."

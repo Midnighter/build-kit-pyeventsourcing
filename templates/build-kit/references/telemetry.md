@@ -1,6 +1,6 @@
 # Telemetry reference implementation
 
-The working source for `src/snake_case({ProjectName})/telemetry.py`, its wiring, and its
+The working source for `src/snake_case({ProjectName})/shared/telemetry.py`, its wiring, and its
 unit tests. Copy from here rather than deriving it from prose — the *why* lives in
 `.build-kit/CLAUDE.md` → *Observability* and is deliberately not repeated below.
 
@@ -11,7 +11,7 @@ Read this when:
 - a build skill's **Step 0** finds `telemetry.py` missing in an existing project.
 
 `telemetry.py` is shared runtime, written **once** per project. If it already exists,
-import from it and change nothing.
+import its names from `snake_case({ProjectName}).shared` and change nothing.
 
 ### Placeholders
 
@@ -25,15 +25,15 @@ from them at code-generation time, never carried separately.
 | `snake_case({ProjectName})` | the single top-level package under `src/` — **confirm it on disk** rather than deriving a name that is not there | `my_project` |
 | `{ProjectAuthor}` | `name` from `[project] authors` — copy the exact spelling already used by existing modules | `A. N. Author` |
 | `{YYYY}` | the current year, matching the headers on existing modules | `2026` |
-| `{Context}` | the bounded context in PascalCase, from the slice definition's `context` field. `snake_case({Context})` is the sub-package under the project package | `Kennel` → `src/my_project/kennel/` |
+| `{Context}` | the bounded context in PascalCase, from the slice definition's `context` field. `snake_case({Context})` is the sub-package under `context/` in the project package | `Kennel` → `src/my_project/context/kennel/` |
 | `{SliceName}` | the slice title in PascalCase | `RegisterDog` |
-| `{EventName}` | any event `Decision` in `snake_case({Context})/events.py` — the tests only need one that exists | `DogRegistered` |
+| `{EventName}` | any event `Decision` in `context/snake_case({Context})/events.py` — the tests only need one that exists | `DogRegistered` |
 
 The Example column is a worked illustration only — every value comes from the project you
 are in, never from this table.
 
-**When a context shares the project's name, the package path doubles up** —
-`src/my_project/my_project/` for a `MyProject` context inside `MyProject`. That is
+**When a context shares the project's name, the package path repeats it** —
+`src/my_project/context/my_project/` for a `MyProject` context inside `MyProject`. That is
 expected, not a mistake to correct: `{Context}` is resolved from the slice definition, and
 the two segments mean different things even when they spell the same. Do not collapse them
 to one.
@@ -44,7 +44,7 @@ skills.
 
 ---
 
-## 1. `src/snake_case({ProjectName})/telemetry.py`
+## 1. `src/snake_case({ProjectName})/shared/telemetry.py`
 
 ```python
 # Copyright {YYYY} {ProjectAuthor}
@@ -63,7 +63,7 @@ from opentelemetry.context import Context
 from opentelemetry.propagate import extract, inject
 from opentelemetry.trace import Link, Span, SpanKind
 
-from snake_case({ProjectName}).metadata import CORRELATION_ID_KEY
+from snake_case({ProjectName}).shared.metadata import CORRELATION_ID_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -344,14 +344,16 @@ def instrument_recorder(app: BasicDcbApplication) -> None:
 ## 2. Wiring — written once
 
 `telemetry.py` does nothing until it is called. The whole footprint is one import and two
-`with`s in `application.py`, plus one import and three calls in `main.py`. Neither file is
-ever edited again for telemetry, and neither is a per-slice edit.
+`with`s in `application.py`, plus one import and three calls in `main.py`.
+`shared/__init__.py` re-exports the module's public names (`.build-kit/CLAUDE.md` →
+*First-time project setup*). Neither wired file is ever edited again for telemetry, and
+neither is a per-slice edit.
 
-### `src/snake_case({ProjectName})/application.py`
+### `src/snake_case({ProjectName})/shared/application.py`
 
 ```python
-from snake_case({ProjectName}).metadata import command_metadata
-from snake_case({ProjectName}).telemetry import command_span, save_span
+from snake_case({ProjectName}).shared.metadata import command_metadata
+from snake_case({ProjectName}).shared.telemetry import command_span, save_span
 
 
 class {ProjectName}App(DcbApplication):
@@ -385,7 +387,7 @@ constructed *and* when they are appended. The library's `do()` appends through
 ### `src/snake_case({ProjectName})/main.py`
 
 ```python
-from snake_case({ProjectName}).telemetry import (
+from snake_case({ProjectName}).shared import (
     configure_telemetry,
     instrument_app,
     instrument_recorder,
@@ -415,7 +417,7 @@ goes immediately after `stack.enter_context({ProjectName}App())`, on the same pr
 ```python
 from eventsourcing import Tagged, TrackingInfo
 
-from snake_case({ProjectName}).telemetry import consumer_span
+from snake_case({ProjectName}).shared import consumer_span
 
 
     def process_event(
@@ -481,14 +483,14 @@ from eventsourcing import (
 from eventsourcing.pydantic import CommandSlice
 from opentelemetry import trace
 
-from snake_case({ProjectName}) import telemetry
-from snake_case({ProjectName}).application import {ProjectName}App
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).metadata import CORRELATION_ID_KEY
-from snake_case({ProjectName}).telemetry import (
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).shared import (
+    CORRELATION_ID_KEY,
+    {ProjectName}App,
     command_span,
     configure_telemetry,
     instrument_recorder,
+    telemetry,
 )
 
 if TYPE_CHECKING:

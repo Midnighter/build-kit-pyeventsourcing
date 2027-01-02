@@ -5,14 +5,14 @@
 // slice work: the package manifest/lock files (no new/changed dependencies) and
 // the shared runtime, which each skill's Step 0 commits on its own as a `chore:`.
 
-// pyeventsourcing: the Python manifest, lock files and shared runtime modules.
+// pyeventsourcing: the Python manifest, lock files and shared package.
 const BLOCKED = [
   {
     pattern: /^(pyproject\.toml|requirements\.txt|requirements\/.*)$/,
     reason: 'dependency/package manifest changes are not allowed from a slice commit',
   },
   {
-    pattern: /^src\/[^/]+\/(api|application|command|metadata|telemetry)\.py$/,
+    pattern: /^src\/[^/]+\/shared\//,
     reason: 'shared runtime is never written by slice work — commit it on its own as a chore:',
   },
 ];

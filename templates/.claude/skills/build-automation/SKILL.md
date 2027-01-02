@@ -63,11 +63,11 @@ A slice is built *on* the shared runtime; it never carries a copy of it. Before 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
-| `api.py` | ditto — `command.py` imports its `ApiModel` |
-| `command.py` | ditto — the command this automation fires subclasses its `CommandSlice` |
-| `metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md`; this slice type imports its `CORRELATION_ID_KEY` and `CAUSATION_ID_KEY` |
-| `telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
-| `application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
+| `shared/api.py` | ditto — `command.py` imports its `ApiModel` |
+| `shared/command.py` | ditto — the command this automation fires subclasses its `CommandSlice` |
+| `shared/metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md`; this slice type imports its `CORRELATION_ID_KEY` and `CAUSATION_ID_KEY` |
+| `shared/telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
+| `shared/application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
 | `main.py` | ditto — including `configure_telemetry()`, `instrument_app()`, `instrument_recorder()` and `add_middleware(MetadataMiddleware)` |
 | `projection.py` | `.build-kit/CLAUDE.md` → *Projection runners*; **required** by this slice type — see Step 5 |
 | `tests/unit/test_projection.py` | ditto — the upgrade tripwire that pairs with `projection.py`; **its absence is invisible**, since a suite passes just as green without it |
@@ -140,8 +140,8 @@ Apply these transforms mechanically; do not introduce new placeholder tokens.
 The command the automation fires is an ordinary state-change slice, and it is a
 **separate artifact** — not part of this slice's files-to-create tree. Build it with
 **build-state-change**, which creates
-`src/snake_case({ProjectName})/snake_case({Context})/events.py` and
-`src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({CommandSliceName})/slice.py`,
+`src/snake_case({ProjectName})/context/snake_case({Context})/events.py` and
+`src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({CommandSliceName})/slice.py`,
 then come back here. The automation reuses that `Slice` unchanged; the only difference
 is what invokes it.
 
@@ -164,7 +164,7 @@ Two automation-specific constraints that build-state-change will not tell you:
 
 ## Step 3 — Create `projection.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
 
 Four pieces live here: the view (its abstract interface plus a concrete
 implementation), the `Projection` that maintains it, and the two module-level factories
@@ -199,15 +199,18 @@ from eventsourcing.projection import Projection
 from eventsourcing.pydantic import Decision
 from eventsourcing.utils import Environment, EnvType, get_topic
 
-from snake_case({ProjectName}).application import {ProjectName}App
-from snake_case({ProjectName}).metadata import CAUSATION_ID_KEY, CORRELATION_ID_KEY
-from snake_case({ProjectName}).projection import SharedAppProjectionRunner
-from snake_case({ProjectName}).snake_case({Context}).events import (
+from snake_case({ProjectName}).context.snake_case({Context}).events import (
     {EmittedEventName},
     {TriggerEventName},
 )
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({CommandSliceName}).slice import (
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({CommandSliceName}).slice import (
     {CommandSliceName}Slice,
+)
+from snake_case({ProjectName}).projection import SharedAppProjectionRunner
+from snake_case({ProjectName}).shared import (
+    CAUSATION_ID_KEY,
+    CORRELATION_ID_KEY,
+    {ProjectName}App,
 )
 
 logger = logging.getLogger(__name__)
@@ -1343,15 +1346,17 @@ worth writing.
 ```
 src/snake_case({ProjectName})/
     projection.py                     # SHARED RUNTIME — SharedAppProjectionRunner + ProjectionSupervisor (create ONLY if absent; never per-slice)
-    metadata.py                       # SHARED RUNTIME — verified in Step 0; supplies the causal id keys, never written per-slice
-    telemetry.py                      # SHARED RUNTIME — verified in Step 0; supplies `consumer_span`, never written per-slice
     main.py                           # EDITED, not created — view, supervisor registration, and health.py's router if this is the first supervisor
     health.py                         # SHARED RUNTIME — /livez + /readyz; create ONLY if this slice registers the project's first supervisor
 
-src/snake_case({ProjectName})/snake_case({Context})/slice/
+src/snake_case({ProjectName})/shared/
+    metadata.py                       # SHARED RUNTIME — verified in Step 0; supplies the causal id keys, never written per-slice
+    telemetry.py                      # SHARED RUNTIME — verified in Step 0; supplies `consumer_span`, never written per-slice
+
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/
     __init__.py                       # created by the context's first slice: header + one-line docstring
 
-src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py
     projection.py                     # view, projection, runner, create_view, create_runner
     slice.py                          # only if the model defines a failure event
@@ -1374,7 +1379,7 @@ slice** — it holds the one hand-written `__exit__` override that couples to pr
 If it already exists, import from it and change nothing.
 
 The command slice under
-`src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({CommandSliceName})/` is
+`src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({CommandSliceName})/` is
 **not** listed here — it is build-state-change's artifact (Step 2), with its own tests.
 
 ---
@@ -1412,5 +1417,5 @@ The command slice under
 - [ ] If the trigger event is recorded unconditionally, a test proves a duplicate trigger for completed work leaves the ledger empty, synchronised on a later event's position than the duplicate's own
 - [ ] No `routes.py` created (automations are not exposed via HTTP) — `health.py` is the one exception, and it is operational, not this slice's surface
 - [ ] `health.py` exists with `/livez` and `/readyz`, its router is `include_router`'d last in `create_app()`, and its 503 path has an integration test; added here if this slice registered the project's first supervisor, left untouched if an earlier one did
-- [ ] Step 0 ran: `api.py`, `command.py`, `metadata.py`, `telemetry.py`, `application.py`, `main.py`, `projection.py` and `tests/unit/test_projection.py` all exist, and anything created there was committed as a `chore:` before this slice
+- [ ] Step 0 ran: `shared/api.py`, `shared/command.py`, `shared/metadata.py`, `shared/telemetry.py`, `shared/application.py`, `main.py`, `projection.py` and `tests/unit/test_projection.py` all exist, and anything created there was committed as a `chore:` before this slice
 - [ ] `process_event`'s `match` is wrapped in one `consumer_span(envelope, ...)` that re-raises, and `_fire`'s broad guard stays narrowly scoped to the command port — its already-applied branch logs at `info`, everything else still at `exception`

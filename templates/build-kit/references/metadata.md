@@ -1,6 +1,6 @@
 # Event metadata reference implementation
 
-The working source for `src/snake_case({ProjectName})/metadata.py`, its wiring, and its
+The working source for `src/snake_case({ProjectName})/shared/metadata.py`, its wiring, and its
 tests. Copy from here rather than deriving it from prose — the *why* lives in
 `.build-kit/CLAUDE.md` → *Event metadata* and is deliberately not repeated below.
 
@@ -11,9 +11,10 @@ Read this when:
 - a build skill's **Step 0** finds `metadata.py` missing in an existing project.
 
 `metadata.py` is shared runtime, written **once** per project. If it already exists,
-import from it and change nothing. It imports nothing of the project's own, so it can be
-created before any slice exists — but it must exist before `application.py` (which
-imports `command_metadata`) and `main.py` (which imports `MetadataMiddleware`).
+import its names from `snake_case({ProjectName}).shared` and change nothing. It imports
+nothing of the project's own, so it can be created before any slice exists — but it must
+exist before `application.py` (which imports `command_metadata`) and `main.py` (which
+imports `MetadataMiddleware`).
 
 ### Placeholders
 
@@ -44,7 +45,7 @@ skills.
 
 ---
 
-## 1. `src/snake_case({ProjectName})/metadata.py`
+## 1. `src/snake_case({ProjectName})/shared/metadata.py`
 
 ```python
 # Copyright {YYYY} {ProjectAuthor}
@@ -202,15 +203,17 @@ class MetadataMiddleware:
 
 `metadata.py` does nothing until it is called. The whole footprint is one import and one
 context manager in `application.py`, plus one import and one `add_middleware` in
-`main.py`. Neither file is ever edited again for metadata, and neither is a per-slice
-edit. **No slice, route, or view ever touches metadata directly** — that is what keeps
-adding a future key (`source`, `actor`, tenant) a one-line change in `metadata.py`.
+`main.py`. `shared/__init__.py` re-exports the module's public names (`.build-kit/CLAUDE.md`
+→ *First-time project setup*). Neither wired file is ever edited again for metadata, and
+neither is a per-slice edit. **No slice, route, or view ever touches metadata directly** —
+that is what keeps adding a future key (`source`, `actor`, tenant) a one-line change in
+`metadata.py`.
 
-### `src/snake_case({ProjectName})/application.py`
+### `src/snake_case({ProjectName})/shared/application.py`
 
 ```python
-from snake_case({ProjectName}).metadata import command_metadata
-from snake_case({ProjectName}).telemetry import command_span
+from snake_case({ProjectName}).shared.metadata import command_metadata
+from snake_case({ProjectName}).shared.telemetry import command_span
 
 
 class {ProjectName}App(DcbApplication):
@@ -233,7 +236,7 @@ call `do()`.
 ### `src/snake_case({ProjectName})/main.py`
 
 ```python
-from snake_case({ProjectName}).metadata import MetadataMiddleware
+from snake_case({ProjectName}).shared import MetadataMiddleware
 
 
 def create_app() -> FastAPI:
@@ -273,7 +276,7 @@ from uuid import UUID
 import pytest
 from eventsourcing import get_metadata, set_metadata
 
-from snake_case({ProjectName}).metadata import (
+from snake_case({ProjectName}).shared import (
     CORRELATION_ID_KEY,
     CREATED_AT_KEY,
     command_metadata,
@@ -413,16 +416,16 @@ from eventsourcing import get_metadata
 from fastapi import FastAPI, status
 from fastapi.testclient import TestClient
 
-from snake_case({ProjectName}).api import POSITION_HEADER
-from snake_case({ProjectName}).metadata import (
+from snake_case({ProjectName}).shared import (
     CORRELATION_ID_HEADER,
     CORRELATION_ID_KEY,
     CREATED_AT_KEY,
+    POSITION_HEADER,
     MetadataMiddleware,
 )
 
 if TYPE_CHECKING:
-    from snake_case({ProjectName}).application import {ProjectName}App
+    from snake_case({ProjectName}).shared import {ProjectName}App
 
 
 def test_response_echoes_a_minted_correlation_id(client: TestClient) -> None:

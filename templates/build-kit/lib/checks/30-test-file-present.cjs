@@ -8,7 +8,7 @@
 const { execSync } = require('child_process');
 
 // pyeventsourcing: the Python implementation files and test layout.
-const IMPLEMENTATION_FILE = /^src\/[^/]+\/([^/]+)\/slice\/([^/]+)\/(?:slice|projection)\.py$/;
+const IMPLEMENTATION_FILE = /^src\/[^/]+\/context\/([^/]+)\/slice\/([^/]+)\/(?:slice|projection)\.py$/;
 
 module.exports = {
   name: 'test-file-present',

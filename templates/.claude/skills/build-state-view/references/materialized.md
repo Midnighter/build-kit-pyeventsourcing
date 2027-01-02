@@ -116,7 +116,7 @@ takes a `tracking` argument for.
 
 ## Step 3 — Create `projection.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/projection.py`
 
 Five pieces live here: the view's abstract interface, its concrete
 implementation(s), the `Projection` that feeds it, a `{SliceName}Runner`, and the
@@ -156,9 +156,9 @@ from eventsourcing.projection import Projection
 from eventsourcing.pydantic import Decision
 from eventsourcing.utils import Environment, EnvType, get_topic
 
-from snake_case({ProjectName}).application import {ProjectName}App
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
 from snake_case({ProjectName}).projection import SharedAppProjectionRunner
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).shared import {ProjectName}App
 
 
 @dataclass
@@ -494,7 +494,7 @@ wildcard, and persisting `tracking` on every branch. Slice-specific points:
 
 ### Instrumenting `process_event`
 
-`src/snake_case({ProjectName})/telemetry.py` exists — Step 0 established that.
+`src/snake_case({ProjectName})/shared/telemetry.py` exists — Step 0 established that.
 Wrap the whole `match` in one consumer span, which is the only place a
 projection needs telemetry:
 
@@ -544,7 +544,7 @@ identical either way:
 
 ## Step 4 — Create `routes.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
 
 The route depends on the **view**, not the application — the whole point of
 materializing is that a query never touches the event store. The view is created
@@ -561,14 +561,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 
-from snake_case({ProjectName}).api import ApiModel
-from snake_case({ProjectName}).auth import require_dog_owner_self  # the slice's actor rule
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (
+from snake_case({ProjectName}).shared import require_dog_owner_self  # the slice's actor rule
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (
     {SliceName}View,
 )
-from snake_case({ProjectName}).view import (
+from snake_case({ProjectName}).shared import (
     NOT_FOUND_RESPONSE,
     VIEW_RESPONSES,
+    ApiModel,
     PositionAtLeast,
     is_behind,
     materialized_position,
@@ -714,8 +714,8 @@ themselves — no runner, no background thread, no `ProjectionRunner` involved:
 from eventsourcing.domain import TaggedEvent
 from eventsourcing.persistence import Tracking
 
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (
     {EntryName},
     {SliceName}Projection,
     POPO{SliceName}View,
@@ -798,11 +798,11 @@ import pytest
 from eventsourcing.domain import TaggedEvent
 from fastapi.testclient import TestClient
 
-from snake_case({ProjectName}).application import {ProjectName}App
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (
     {SliceName}View,
 )
+from snake_case({ProjectName}).shared import {ProjectName}App
 
 
 @pytest.fixture
@@ -1014,16 +1014,16 @@ from functools import partial                                   # ADD
 
 from fastapi import FastAPI
 
-from snake_case({ProjectName}).application import {ProjectName}App
-from snake_case({ProjectName}).projection import ProjectionSupervisor   # ADD
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).projection import (  # ADD
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).projection import (  # ADD
     create_runner,
     create_view,
 )
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).routes import (      # ADD
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).routes import (      # ADD
     router as snake_case({SliceName})_router,
 )
-from snake_case({ProjectName}).telemetry import (
+from snake_case({ProjectName}).projection import ProjectionSupervisor   # ADD
+from snake_case({ProjectName}).shared import (
+    {ProjectName}App,
     configure_telemetry,
     instrument_app,
     instrument_recorder,
@@ -1222,17 +1222,18 @@ docs/
     openapi.json                                          # REGENERATED, not hand-written
 src/snake_case({ProjectName})/
     main.py                                               # EDITED, not created — router, view, supervisor registration, health.py's router
-    api.py                                                # SHARED RUNTIME — verified in Step 0; ApiModel, the base of the response model
     health.py                                             # SHARED RUNTIME — /livez + /readyz; create ONLY if this slice registers the project's first supervisor
     projection.py                                         # SHARED RUNTIME — SharedAppProjectionRunner + ProjectionSupervisor (create ONLY if absent; never per-slice)
+src/snake_case({ProjectName})/shared/
+    api.py                                                # SHARED RUNTIME — verified in Step 0; ApiModel, the base of the response model
     metadata.py                                           # SHARED RUNTIME — verified in Step 0; never written per-slice
     telemetry.py                                          # SHARED RUNTIME — verified in Step 0; supplies `consumer_span`, never written per-slice
     view.py                                               # SHARED RUNTIME — verified in Step 0; the position helpers routes.py imports
-src/snake_case({ProjectName})/snake_case({Context})/
+src/snake_case({ProjectName})/context/snake_case({Context})/
     events.py                                             # shared event Decisions (add new types here; do not remove existing ones)
-src/snake_case({ProjectName})/snake_case({Context})/slice/
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/
     __init__.py                                           # created by the context's first slice: header + one-line docstring
-src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py                                           # package marker
     projection.py                                         # View interface + POPO impl (+ Postgres impl only if deployed) + Projection + Runner + create_view() + create_runner()
     routes.py                                             # FastAPI router reading the view from request.state

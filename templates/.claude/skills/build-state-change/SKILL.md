@@ -25,7 +25,7 @@ A state-change slice processes a command using event sourcing. It:
 2. Validates the command against that state
 3. Emits new events if valid, raises if not
 
-The slice is expressed as an `eventsourcing.pydantic.Slice` subclass and invoked via **the project's one central application**, `{ProjectName}App` in `src/snake_case({ProjectName})/application.py`. A slice never defines an application of its own — see **Key patterns**.
+The slice is expressed as an `eventsourcing.pydantic.Slice` subclass and invoked via **the project's one central application**, `{ProjectName}App` in `src/snake_case({ProjectName})/shared/application.py`. A slice never defines an application of its own — see **Key patterns**.
 
 ---
 
@@ -36,14 +36,14 @@ A slice is built *on* the shared runtime; it never carries a copy of it. Before 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
-| `api.py` | ditto — every request model subclasses its `ApiModel` |
-| `command.py` | ditto — this slice type subclasses its `CommandSlice` |
-| `metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md` |
-| `telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
-| `application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
+| `shared/api.py` | ditto — every request model subclasses its `ApiModel` |
+| `shared/command.py` | ditto — this slice type subclasses its `CommandSlice` |
+| `shared/metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md` |
+| `shared/telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
+| `shared/application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
 | `main.py` | ditto — including `configure_telemetry()`, `instrument_app()`, `instrument_recorder()` and `add_middleware(MetadataMiddleware)` |
 | `projection.py` | not used by this slice type; leave it alone if absent |
-| `auth.py` | `.build-kit/CLAUDE.md` → *Authentication and authorisation*; needed once this slice's screen names an actor — **its absence is invisible**, since an unguarded route answers 201 to anyone |
+| `shared/auth.py` | `.build-kit/CLAUDE.md` → *Authentication and authorisation*; needed once this slice's screen names an actor — **its absence is invisible**, since an unguarded route answers 201 to anyone |
 
 A missing module is an incomplete setup, not an opt-out — in particular, **do not skip a slice's instrumentation because `telemetry.py` is absent.** Create what is missing, run the test suites, and commit it on its own as a `chore:` **before** starting the slice: a shared-runtime module folded into a `feat:` commit is unreviewable and reads as slice-specific when it is not.
 
@@ -55,7 +55,7 @@ If everything is present, change nothing. Import from these modules and move on.
 
 From the slice definition, extract:
 - **sliceName** — the slice title (becomes the `Slice` subclass name and the route handler name)
-- **context** — the bounded context (used to find `src/snake_case({ProjectName})/snake_case({Context})/events.py`)
+- **context** — the bounded context (used to find `src/snake_case({ProjectName})/context/snake_case({Context})/events.py`)
 - **commands[]** — list of commands with their data fields
 - **events[]** — list of events emitted by each command
 - **specifications[]** — test scenarios. If empty, still write at least one happy-path test and one invariant-violation test (e.g. "already processed").
@@ -94,9 +94,9 @@ Apply these transforms mechanically; do not introduce new placeholder tokens.
 
 ## Step 2 — Ensure the shared events module exists
 
-Each context has one `src/snake_case({ProjectName})/snake_case({Context})/events.py` module holding every domain event for that context — events are shared across slices in the same context.
+Each context has one `src/snake_case({ProjectName})/context/snake_case({Context})/events.py` module holding every domain event for that context — events are shared across slices in the same context.
 
-File location: `src/snake_case({ProjectName})/snake_case({Context})/events.py`.
+File location: `src/snake_case({ProjectName})/context/snake_case({Context})/events.py`.
 
 ### Event pattern
 
@@ -121,7 +121,7 @@ Add each new event type to this module. Do NOT remove existing ones.
 
 ## Step 3 — Create `slice.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/slice.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/slice.py`
 
 ### Choose the consistency boundary tags first
 
@@ -145,8 +145,8 @@ The same tags must be attached at **emission time** via `trigger_event(..., tags
 from eventsourcing.domain import event
 from eventsourcing.pydantic import Selector
 
-from snake_case({ProjectName}).command import CommandSlice
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).shared import CommandSlice
 
 
 class {SliceName}Slice(CommandSlice):
@@ -210,7 +210,7 @@ For the common per-entity case, tag scoping does the heavy lifting — you only 
 
 ## Step 4 — Create `routes.py`
 
-File: `src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
+File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/routes.py`
 
 ### Choose the address first
 
@@ -249,9 +249,11 @@ The slice's **screen** element names the lane that may issue this command. Read 
 `slice.json` and decide the rule before writing the route; a command left open to anyone is
 a defect the happy-path tests cannot see.
 
-- **The project has `src/snake_case({ProjectName})/auth.py`** — pick the `require_*`
-  dependency matching the screen's lane, or add one there if the lane is new. Never write
-  the check in the route body.
+- **The project has `src/snake_case({ProjectName})/shared/auth.py`** — pick the `require_*`
+  dependency matching the screen's lane. If the lane is new, add its dependency to
+  `shared/auth.py` and re-export it from `shared/__init__.py` in a `chore:` commit before the
+  slice, because a slice commit may not touch `shared/`. Never write the check in the route
+  body.
 - **The project has no `auth.py` and this slice's screen names an actor** — create it now,
   before the route, and commit it as a `chore:` exactly like any other missing piece of the
   shared runtime. `.build-kit/CLAUDE.md` → *Authentication and authorisation* has the shape
@@ -267,11 +269,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Response, status
 
-from snake_case({ProjectName}).api import ApiModel
-from snake_case({ProjectName}).application import {ProjectName}App, get_application
-from snake_case({ProjectName}).auth import require_licence_manager  # the slice's actor rule
-from snake_case({ProjectName}).command import CommandResponse
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).slice import {SliceName}Slice
+from snake_case({ProjectName}).shared import require_licence_manager  # the slice's actor rule
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).slice import {SliceName}Slice
+from snake_case({ProjectName}).shared import (
+    ApiModel,
+    CommandResponse,
+    {ProjectName}App,
+    get_application,
+)
 
 router = APIRouter(tags=["licences"])  # the entity, pluralised — see step 5 above
 
@@ -358,8 +363,8 @@ import pytest
 from eventsourcing.dcb.gwt import given
 from eventsourcing.domain import TaggedEvent
 
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).slice import {SliceName}Slice
-from snake_case({ProjectName}).snake_case({Context}).events import {EventName}
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).slice import {SliceName}Slice
+from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
 
 # Reuse the same values for the entity id: the tag on `given()` events must
 # fall inside the slice's consistency boundary or `when()` will not see them.
@@ -476,7 +481,7 @@ The rules:
 **Mandatory for every slice.** In `src/snake_case({ProjectName})/main.py`, add the import and the `include_router` line inside `create_app()`:
 
 ```python
-from snake_case({ProjectName}).snake_case({Context}).slice.snake_case({SliceName}).routes import (
+from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).routes import (
     router as snake_case({SliceName})_router,
 )
 
@@ -485,7 +490,7 @@ def create_app() -> FastAPI:
     app.include_router(snake_case({SliceName})_router)
 ```
 
-Those two lines are the only per-slice change to `main.py` — the `lifespan` is **not** touched, and `src/snake_case({ProjectName})/application.py` is never edited at all.
+Those two lines are the only per-slice change to `main.py` — the `lifespan` is **not** touched, and `src/snake_case({ProjectName})/shared/application.py` is never edited at all.
 
 **Append the `include_router` line to the end of the block; do not reorder the existing ones.** Starlette serves the first route whose pattern fully matches, so a path parameter registered ahead of a literal it can match silently swallows that literal's requests and answers them from the wrong handler — no startup error, no log line. Appending keeps every already-working route ahead of yours. If this slice's path *could* match an existing literal path, redesign the address rather than relying on the order (`.build-kit/CLAUDE.md` → *Never let a literal segment sit where a path parameter could match it*).
 
@@ -532,16 +537,17 @@ docs/
     openapi.json                                          # REGENERATED, not hand-written
 src/snake_case({ProjectName})/
     main.py                                               # EDITED, not created — one import + one include_router line
+src/snake_case({ProjectName})/shared/
     api.py                                                # SHARED RUNTIME — verified in Step 0; never written per-slice
     command.py                                            # SHARED RUNTIME — verified in Step 0; never written per-slice
     metadata.py                                           # SHARED RUNTIME — verified in Step 0; never written per-slice
     telemetry.py                                          # SHARED RUNTIME — verified in Step 0; never written per-slice
     application.py                                        # SHARED RUNTIME — verified in Step 0; NOT edited by a slice
-src/snake_case({ProjectName})/snake_case({Context})/
+src/snake_case({ProjectName})/context/snake_case({Context})/
     events.py                                             # add new event `Decision` here (shared across slices)
-src/snake_case({ProjectName})/snake_case({Context})/slice/
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/
     __init__.py                                           # created by the context's first slice: header + one-line docstring
-src/snake_case({ProjectName})/snake_case({Context})/slice/snake_case({SliceName})/
+src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/
     __init__.py                                           # package marker
     slice.py                                              # Slice subclass ONLY — no application class
     routes.py                                             # FastAPI router with POST endpoint

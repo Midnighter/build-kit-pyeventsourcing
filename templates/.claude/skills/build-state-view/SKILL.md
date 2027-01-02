@@ -40,18 +40,18 @@ A slice is built *on* the shared runtime; it never carries a copy of it. Before 
 | Module | If missing |
 |--------|------------|
 | `__init__.py` | `.build-kit/CLAUDE.md` → *First-time project setup* |
-| `api.py` | ditto — every response model subclasses its `ApiModel` |
-| `command.py` | ditto — a view slice stays on plain `Slice`, but `do()` imports it |
-| `metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md` |
-| `telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
-| `application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
-| `view.py` | ditto — the position headers and helpers every view route below imports; **its absence is invisible**, since a route that never reports a position still answers 200 |
+| `shared/api.py` | ditto — every response model subclasses its `ApiModel` |
+| `shared/command.py` | ditto — a view slice stays on plain `Slice`, but `do()` imports it |
+| `shared/metadata.py` | ditto — the module and its tests are in `.build-kit/references/metadata.md` |
+| `shared/telemetry.py` | ditto — the module and its tests are in `.build-kit/references/telemetry.md` |
+| `shared/application.py` | ditto — including the `do()` override and the `command_metadata()` / `command_span` inside it |
+| `shared/view.py` | ditto — the position headers and helpers every view route below imports; **its absence is invisible**, since a route that never reports a position still answers 200 |
 | `tests/unit/test_view.py` | ditto — pins `is_behind` and `view_headers`, whose `None` branches are otherwise untested |
 | `main.py` | ditto — including `configure_telemetry()`, `instrument_app()`, `instrument_recorder()` and `add_middleware(MetadataMiddleware)` |
 | `projection.py` | `.build-kit/CLAUDE.md` → *Projection runners*; needed by the **materialized** approach only |
 | `tests/unit/test_projection.py` | ditto — the upgrade tripwire that pairs with `projection.py`; **its absence is invisible**, since a suite passes just as green without it |
 | `health.py` | `.build-kit/CLAUDE.md` → *Supervising projections*; holds the `/livez` and `/readyz` routes, required once a supervisor exists — the **materialized** approach registers one |
-| `auth.py` | `.build-kit/CLAUDE.md` → *Authentication and authorisation*; needed once this slice's screen names an actor — **its absence is invisible**, since an unguarded view answers 200 to anyone |
+| `shared/auth.py` | `.build-kit/CLAUDE.md` → *Authentication and authorisation*; needed once this slice's screen names an actor — **its absence is invisible**, since an unguarded view answers 200 to anyone |
 
 A missing module is an incomplete setup, not an opt-out — in particular, **do not skip a slice's instrumentation because `telemetry.py` is absent.** Create what is missing, run the test suites, and commit it on its own as a `chore:` **before** starting the slice: a shared-runtime module folded into a `feat:` commit is unreviewable and reads as slice-specific when it is not.
 
@@ -63,7 +63,7 @@ If everything is present, change nothing. Import from these modules and move on.
 
 From the slice definition, extract:
 - **sliceName** — the projection name (becomes the `Slice` subclass name and the query method name)
-- **context** — the bounded context (used to find `src/snake_case({ProjectName})/snake_case({Context})/events.py`)
+- **context** — the bounded context (used to find `src/snake_case({ProjectName})/context/snake_case({Context})/events.py`)
 - **events[]** — events this projection consumes
 - **readModel / fields** — the shape of the entries this projection exposes
 - **specifications[]** — test scenarios. If empty, still write at least one happy-path test (entity exists, projection returns expected fields) and one negative test (entity does not exist → 404).
@@ -130,9 +130,9 @@ The slice name still has to be traceable, so it moves into `operation_id="snake_
 
 ## Step 2 — Ensure the shared events module exists
 
-Each context has one `src/snake_case({ProjectName})/snake_case({Context})/events.py` module holding every domain event for that context — events are shared across slices in the same context. A view **consumes** events emitted by other (state-change) slices; do not redefine them here.
+Each context has one `src/snake_case({ProjectName})/context/snake_case({Context})/events.py` module holding every domain event for that context — events are shared across slices in the same context. A view **consumes** events emitted by other (state-change) slices; do not redefine them here.
 
-File location: `src/snake_case({ProjectName})/snake_case({Context})/events.py`.
+File location: `src/snake_case({ProjectName})/context/snake_case({Context})/events.py`.
 
 ### Event pattern (for reference — the state-change slice is what creates these)
 
@@ -202,7 +202,7 @@ This applies to **both** approaches, and both references implement it in their S
 1. **Every view response reports the position it reflects**, in the `X-Current-Position` response header — on the 200, on the 404, and on the 425. The header is **omitted** when the position is `None`, which means the store is empty (on-demand) or the projection has processed nothing yet (materialized). Never substitute `0`.
 2. **Every view route accepts an optional `X-Position-AtLeast` request header.** When the view has not reached it, answer an empty `425 Too Early` — before the 404. When the header is absent, there is no precondition and the route behaves exactly as it always did.
 
-Both come from `src/snake_case({ProjectName})/view.py` (`PositionAtLeast`, `VIEW_RESPONSES`, `NOT_FOUND_RESPONSE`, `is_behind`, `view_headers`, `too_early`) — a view route imports them, it does not restate them. `VIEW_RESPONSES` covers the 200 and the 425; a single-entity view that can 404 spreads `NOT_FOUND_RESPONSE` in alongside it, so the position header is documented on that response too. The position itself is `view.last_known_position` for an on-demand view and `materialized_position(view)` for a materialized one.
+Both come from `src/snake_case({ProjectName})/shared/view.py` (`PositionAtLeast`, `VIEW_RESPONSES`, `NOT_FOUND_RESPONSE`, `is_behind`, `view_headers`, `too_early`) — a view route imports them, it does not restate them. `VIEW_RESPONSES` covers the 200 and the 425; a single-entity view that can 404 spreads `NOT_FOUND_RESPONSE` in alongside it, so the position header is documented on that response too. The position itself is `view.last_known_position` for an on-demand view and `materialized_position(view)` for a materialized one.
 
 This is what makes read-your-writes checkable: a client keeps the `position` from a command's 201 and polls the view with it, on whatever interval it chooses. **The route never blocks and never waits** — no `view.wait()` in a handler.
 
@@ -220,8 +220,9 @@ exists. Where the view is addressed by a subject's own id (`/students/{studentId
 the rule is almost always **ownership**: the id in the path must equal the one the caller's
 token names.
 
-- **The project has `src/snake_case({ProjectName})/auth.py`** — use the `require_*`
-  dependency for the screen's lane, in the decorator's `dependencies=[...]`.
+- **The project has `src/snake_case({ProjectName})/shared/auth.py`** — use the `require_*`
+  dependency for the screen's lane, in the decorator's `dependencies=[...]`. A new lane's
+  dependency goes into `shared/auth.py` and `shared/__init__.py` in a `chore:` commit first.
 - **It has no `auth.py` and this slice's screen names an actor** — create it first and
   commit as a `chore:`, per `.build-kit/CLAUDE.md` → *Authentication and authorisation*.
 - **The board draws the screen in more than one actor's lane** with no rule distinguishing

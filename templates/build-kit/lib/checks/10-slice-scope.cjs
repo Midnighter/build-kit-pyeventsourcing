@@ -16,19 +16,15 @@ const ALLOWED_EXCEPTIONS = [
 
 // pyeventsourcing: shared runtime a slice creates only if absent. Changing an existing one is its own commit.
 const NEW_FILES_ONLY = [
-  /^src\/[^/]+\/(projection|health|view)\.py$/,
-  /^tests\/unit\/test_(projection|view)\.py$/,
+  /^src\/[^/]+\/(projection|health)\.py$/,
+  /^tests\/unit\/test_projection\.py$/,
   /^tests\/integration\/test_health\.py$/,
 ];
-
-// pyeventsourcing: the reverse for auth.py — a slice may add a require_* dependency for a new actor
-// lane, but creating the module is a `chore:`.
-const EDITS_ONLY = [/^src\/[^/]+\/auth\.py$/];
 
 // Captures the context and slice segments so files from two different slices
 // in one commit can be told apart — SLICE_PATTERN alone only proves a path is
 // *inside some* slice folder, not which one.
-const SLICE_KEY_PATTERN = /^src\/[^/]+\/([^/]+)\/slice\/([^/]+)\//; // pyeventsourcing: slice sub-package
+const SLICE_KEY_PATTERN = /^src\/[^/]+\/context\/([^/]+)\/slice\/([^/]+)\//; // pyeventsourcing: context and slice sub-packages
 
 // pyeventsourcing: the key is {context}/{slice}, as in the test paths.
 function sliceKeyOf(p) {
@@ -41,10 +37,10 @@ function belongsToSlice({ status, path: p }, sliceKey) {
   const [context, slice] = sliceKey.split('/');
   const inPackage = p.replace(/^src\/[^/]+\//, 'src/');
   return (
-    inPackage.startsWith(`src/${context}/slice/${slice}/`) ||
-    inPackage === `src/${context}/events.py` ||
-    (inPackage === `src/${context}/__init__.py` && status === 'A') || // a new context
-    (inPackage === `src/${context}/slice/__init__.py` && status === 'A') || // its first slice
+    inPackage.startsWith(`src/context/${context}/slice/${slice}/`) ||
+    inPackage === `src/context/${context}/events.py` ||
+    (inPackage === `src/context/${context}/__init__.py` && status === 'A') || // a new context
+    (inPackage === `src/context/${context}/slice/__init__.py` && status === 'A') || // its first slice
     p.startsWith(`tests/acceptance/${sliceKey}/`) ||
     p === `tests/integration/${context}/test_${slice}.py` ||
     p === `tests/unit/${context}/test_${slice}.py` ||
@@ -68,7 +64,6 @@ module.exports = {
       const { status, path: p } = change;
       if (ALLOWED_EXCEPTIONS.some((r) => r.test(p))) continue;
       if (status === 'A' && NEW_FILES_ONLY.some((r) => r.test(p))) continue;
-      if (status === 'M' && EDITS_ONLY.some((r) => r.test(p))) continue;
       if (belongsToSlice(change, primarySlice)) continue;
 
       const key = sliceKeyOf(p);
