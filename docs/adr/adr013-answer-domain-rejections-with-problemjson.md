@@ -1,12 +1,12 @@
 # ADR013 - Answer domain rejections with problem+json
 
 - Date: 2026-08-12
-- Status: PROPOSED
+- Status: ACCEPTED
 - Author: Moritz E. Beber
 
 ## Decision
 
-Command slices raise typed domain errors, subclasses of one base class in the shared runtime, instead of untyped `ValueError`s. One exception handler registered in `create_app()` answers them as `application/problem+json` (RFC 9457) with `409 Conflict`. `422` stays for request bodies that fail Pydantic validation. The kit has deferred this change and has not adopted it yet.
+Command slices raise typed domain errors, subclasses of one base class in the shared runtime, instead of untyped `ValueError`s. One exception handler registered in `create_app()` answers them as `application/problem+json` (RFC 9457) with `409 Conflict`. `422` stays for request bodies that fail Pydantic validation.
 
 ## Context
 
@@ -23,16 +23,16 @@ Two questions stay open in `notes.md`. Should `slice.json`, the source of truth 
 
 ### Option 1 (SELECTED): Typed domain errors answered by one problem+json handler
 
-A domain error base class lives in the shared runtime next to `command.py`. It is created once and never per slice, the same rule as `CommandOutcome`. Each rejection reason becomes a subclass with a stable `type` slug. `create_app()` registers one handler that maps the base class to a `JSONResponse` with `media_type="application/problem+json"`, carrying `type`, `title`, `status`, `detail` and `instance`. Routes declare their problem responses in OpenAPI (`responses={409: …}`), so the `type` URIs become part of the committed `docs/openapi.json`. The `except ValueError` block disappears from the per-slice `routes.py` template.
+A domain error base class lives in the shared runtime next to `command.py` and is written once, never per slice. Each rejection reason becomes a subclass with a stable `type` slug. `create_app()` registers one handler that maps the base class to a `JSONResponse` with `media_type="application/problem+json"`, carrying `type`, `title`, `status`, `detail` and `instance`. Routes declare their problem responses in OpenAPI (`responses={409: …}`), so the `type` URIs become part of the committed `docs/openapi.json`. The `except ValueError` block disappears from the per-slice `routes.py` template.
 
 #### Consequences
 
-- Proposed because: the 409 the *Error mapping* table promises becomes real, and a client can tell a domain rejection from a malformed request by status alone.
-- Proposed because: clients branch on a documented `type` URI instead of matching a prose string.
-- Proposed because: acceptance tests assert `pytest.raises(LicenceAlreadyCancelled)` instead of `pytest.raises(ValueError, match="already_processed")`, so they check the reason rather than its spelling.
-- Proposed because: every route template gets simpler, since one app-level handler replaces a `try/except` per route.
-- Proposed despite: it touches the slice, route and test templates in every slice skill, plus `create_app()` and the shared runtime.
-- Proposed despite: `type` URIs are a public contract that needs a home, a versioning rule and a decision on who writes them.
+- Adopted because: the 409 the *Error mapping* table promises becomes real, and a client can tell a domain rejection from a malformed request by status alone.
+- Adopted because: clients branch on a documented `type` URI instead of matching a prose string.
+- Adopted because: acceptance tests assert `pytest.raises(LicenceAlreadyCancelled)` instead of `pytest.raises(ValueError, match="already_processed")`, so they check the reason rather than its spelling.
+- Adopted because: every route template gets simpler, since one app-level handler replaces a `try/except` per route.
+- Adopted despite: it touches the slice, route and test templates in every slice skill, plus `create_app()` and the shared runtime.
+- Adopted despite: `type` URIs are a public contract that needs a home, a versioning rule and a decision on who writes them.
 
 ### Option 2: Keep untyped `ValueError`s flattened to 422
 
@@ -40,7 +40,7 @@ Slices keep raising `ValueError` with a reason string, and each route keeps tran
 
 #### Consequences
 
-- Deferred because: nothing in the generated projects needs it yet, and the refactor spans every slice skill.
+- Rejected despite: the slice skills need no refactor.
 - Rejected because: the *Error mapping* table keeps promising a 409 that no template produces.
 - Rejected because: domain rejections and request-shape errors share one status, and clients have to match `detail` strings.
 
