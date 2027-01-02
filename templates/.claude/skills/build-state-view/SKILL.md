@@ -27,7 +27,7 @@ state.
 This can be done in one of two broad ways:
 
 1. **On-demand**: The projection is rebuilt from the event store on every query. This is the simplest approach. It has the benefit that the view is always up-to-date with the event store, but it also means that every query hits your event store and prevents optimizations like caching or indexing.
-2. **Materialized**: The projection is built in the background and is stored in a standalone `TrackingRecorder` — backed either by `POPOTrackingRecorder` (in-memory, the default) or `PostgresTrackingRecorder` (durable). This allows for faster queries, avoids hitting the event store on every query, but it also means that the view may be stale if the background process hasn't caught up with the event store and requires additional infrastructure.
+2. **Materialized**: A `ReadModelPolicy` keeps a standalone view up to date in the background, run by an `EventProcessor`. The view is a tracking recorder: `POPOTrackingRecorder` (in-memory, the default, processed in the API) or `PostgresTrackingRecorder` (durable, processed in the worker). This allows for faster queries and avoids hitting the event store on every query, but it also means that the view may be stale if its processor hasn't caught up with the event store, and a durable view requires additional infrastructure.
 
 Check any comments in the slice definition for guidance on which approach to use. If none is given, default to **on-demand**.
 
@@ -186,7 +186,7 @@ Applies to the GET route in both approaches:
 | Exception | HTTP status |
 |-----------|-------------|
 | The view has not reached the caller's `X-Sequence-Position-AtLeast` | `425 Too Early` — empty body, **checked before the 404** |
-| **Single-entity** view finished with the entity absent (`view.found is False`) | `404 Not Found` |
+| **Single-entity** view finished with the entity absent (on-demand: `view.found is False`; materialized: the view's getter returns `None`) | `404 Not Found` |
 | **Collection** view finished with nothing to show | `200 OK` with an empty collection — **not** a 404 |
 | A path, query or header value fails validation, such as a malformed `UUID` id | `422 Unprocessable Entity` — FastAPI does this automatically |
 | Anything else | let FastAPI return `500` |
