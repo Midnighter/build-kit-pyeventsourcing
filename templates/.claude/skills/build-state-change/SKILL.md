@@ -134,6 +134,15 @@ Add each new event type to this module. Do NOT remove existing ones.
 
 File: `src/snake_case({ProjectName})/context/snake_case({Context})/slice/snake_case({SliceName})/slice.py`
 
+### Which command is this?
+
+The templates in Steps 3–6 are for a command on an existing entity, which needs no other file. For either of the others, also read its reference, **in full before writing code**: it replaces the templates that differ, and everything else here still applies.
+
+| The slice | Read |
+|-----------|------|
+| A command that creates its own entity | `references/creating.md` |
+| A webhook ingress (Step 4 → *Choose the address first* says when a slice is one) | `references/webhook.md` |
+
 ### Choose the consistency boundary first
 
 Before you write the slice, decide which **entity** its invariant guards. The boundary is what the slice reads, and what the append is conditional on. Within one `Selector`, `types` are ORed and `tags` are ANDed: an event matches when it has one of the types and carries **all** of the tags. Several selectors are ORed. A selector with no tags reads every event of its types, everywhere — a global boundary, which is almost never what you want.
@@ -263,112 +272,6 @@ Notes on the template:
 - `Selector(types=self.event_types, tags=[...])` names every type this class has a handler for. It is optional, and fits only a boundary whose one entity selector covers them all.
 - Import `Selector` from `eventsourcing`, as above; `eventsourcing.pydantic` does not export it.
 
-### A creating command
-
-The route mints the new id and passes it in, so there is nothing to verify. The request carries no id, and a retry arrives with a *new* one: the handler takes the original id from the earlier event, and `execute()` compares every field but the id. The worked example is `IssueLicence`.
-
-```python
-from uuid import UUID  # noqa: TC003
-
-from eventsourcing import Selector, event
-
-from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).shared import IdempotencyKeyReused, IdempotentSlice
-
-
-class {SliceName}Slice(IdempotentSlice):
-    """
-    Issue a licence to a holder.
-
-    The licence id is new, so there is none to verify.
-    """
-
-    def __init__(self, licence_id: UUID, holder: str, idempotency_key: UUID) -> None:
-        super().__init__(idempotency_key)
-        self.licence_id = licence_id
-        self.holder = holder
-        self.earlier: str | None = None
-
-    def consistency_boundary(self) -> list[Selector]:
-        """Select the new licence and whatever this key recorded."""
-        return [
-            Selector(types=[{EventName}], tags=[f"licence:{self.licence_id}"]),
-            *self.key_selectors(),
-        ]
-
-    @event({EventName})
-    def _(self, licence_id: UUID, holder: str) -> None:
-        if self.recorded_under_key():
-            self.licence_id = licence_id
-            self.earlier = holder
-
-    def execute(self) -> None:
-        """Replay a retry, and otherwise issue the licence."""
-        if self.earlier is not None:
-            if self.earlier != self.holder:
-                raise IdempotencyKeyReused
-            self.replay()
-            return
-        self.trigger_event(
-            {EventName},
-            [f"licence:{self.licence_id}", *self.key_tags()],
-            licence_id=self.licence_id,
-            holder=self.holder,
-        )
-```
-
-A rule over something other than the new entity, such as one licence per holder, adds its own selector and tag.
-
-### A webhook
-
-A webhook records what an external system has already done (Step 4 says when a slice is one). It refuses nothing, keeps the sender's ids as the strings they sent and verifies none. Often its boundary is the key alone. The worked example is the external event `Dog Registered`.
-
-```python
-from uuid import UUID  # noqa: TC003
-
-from eventsourcing import Selector, event
-
-from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
-from snake_case({ProjectName}).shared import IdempotencyKeyReused, IdempotentSlice
-
-
-class {SliceName}Slice(IdempotentSlice):
-    """
-    Record that an external system registered a dog.
-
-    The dog id is the sender's, so nothing here can verify it.
-    """
-
-    def __init__(self, dog_id: str, name: str, idempotency_key: UUID) -> None:
-        super().__init__(idempotency_key)
-        self.dog_id = dog_id
-        self.name = name
-        self.earlier: tuple[str, str] | None = None
-
-    def consistency_boundary(self) -> list[Selector]:
-        """Select whatever this delivery recorded."""
-        return self.key_selectors()
-
-    @event({EventName})
-    def _(self, dog_id: str, name: str) -> None:
-        if self.recorded_under_key():
-            self.earlier = (dog_id, name)
-
-    def execute(self) -> None:
-        """Replay a redelivery, and otherwise record the event."""
-        if self.earlier is not None:
-            if self.earlier != (self.dog_id, self.name):
-                raise IdempotencyKeyReused
-            self.replay()
-            return
-        self.trigger_event(
-            {EventName},
-            [f"dog:{self.dog_id}", *self.key_tags()],
-            dog_id=self.dog_id,
-            name=self.name,
-        )
-```
-
 ### State complexity guide
 
 | Scenario | Decision attributes |
@@ -393,32 +296,17 @@ The URL names the **business intention** in the domain's own words, not the slic
 
 1. **Take the entity from the boundary's tag** — the decision you already made in Step 3. `tags=[f"licence:{licence_id}"]` gives `/licences/{licenceId}`. Pluralise the tag kind and kebab-case it. A path whose entity disagrees with the boundary tag is a bug.
 2. **Keep the command's verb, drop the noun the path already carries, add the object if there is one.** `AdminCancelLicence` under `/licences/{licenceId}/` → `cancel`; `ChangeCourseCapacity` under `/courses/{courseId}/` → `change-capacity`; `SubscribeStudent` under `/students/{studentId}/` → `subscribe-to-course`. Imperative verb — never a gerund (`cancelling`) and never a noun-phrase resource (`cancellation-requests`). Keep a qualifier that disambiguates: `admin-cancel` when a `CustomerCancelLicence` also exists.
-3. **Commands that create their own entity** have no id to nest under, but still sit under the collection: `POST /users/register`. **The backend mints the id**: the request has no id field, even where `slice.json` lists one among the command's fields, and the 201 body returns it. Same path shape for a genuinely global boundary (`tags=[]`), using the command's subject as the collection.
+3. **Commands that create their own entity** have no id to nest under: `references/creating.md` has their address. A genuinely global boundary (`tags=[]`) takes the shape `POST /{entities}/{action}`, using the command's subject as the collection.
 
 ```
 AdminCancelLicence + tags=[f"licence:{licence_id}"]
     -> POST /licences/{licenceId}/cancel
-
-RegisterUser (creates the entity)
-    -> POST /users/register        201 body: {userId}
 ```
 
-**Before applying any of the above, check whether this slice is a webhook ingress — it takes a different shape entirely.** It is one whenever the slice exists to record something an *external* system has already done, which on the board looks like an external event feeding an automation, with the domain's real command downstream of that automation rather than on this route. Read the board, not the slice name — an `ExternalRegisterX` slice reads like a command while the element crossing the wire is the event `X Registered`. If that is the shape:
-
-```
-external "Dog Registered" -> automation -> the domain's own command
-    -> POST /webhooks/dog-registered    tags=["webhooks"]    202 Accepted
-```
-
-- **Path** — `POST /webhooks/{external-event}`, the external event's name as a **past participle**, kebab-case. Not an imperative: `register` claims the caller is instructing us and that we may decline, when the sender already decided and our only honest answers are "recorded" and "retry me".
-- **Tag** — `webhooks`, the one case that is not tagged by entity. `/webhooks/` marks an operational boundary: paths an external retry loop hammers, that need at-least-once tolerance, and that no first-party client should call.
-- **Status** — `202 Accepted`, not 201. See the template notes below.
-- **Ids** — the external system's ids stay in the body, as the sender gave them.
-- **Key** — derived from the sender's delivery id, so the sender sends no `Idempotency-Key`.
-- **Request model** — name it for the payload it carries (`DogRegisteredWebhook`), not for a command (`RegisterDogRequest`).
+**Before applying any of the above, check whether this slice is a webhook ingress — it takes a different shape entirely.** It is one whenever the slice exists to record something an *external* system has already done, which on the board looks like an external event feeding an automation, with the domain's real command downstream of that automation rather than on this route. Read the board, not the slice name — an `ExternalRegisterX` slice reads like a command while the element crossing the wire is the event `X Registered`. If that is the shape, its path, tag, status, ids, key and request model are in `references/webhook.md`: read it in full before writing code.
 
 4. **Check the path is free.** `grep` it in `docs/openapi.json` — the committed spec is the source of truth for what already exists (`.build-kit/CLAUDE.md` → *The OpenAPI spec is the source of truth*). A collision means a different action verb, or a mis-identified entity. Also check that your path's parameters cannot **shadow** an existing literal path (`/courses/{courseId}` would swallow `/courses/catalogue`) — the spec shows both happily, so this one is yours to catch. On the very first slice the file does not exist yet; that is expected.
-5. **Tag the router with the entity, not the slice** — `tags=["licences"]`, the same pluralised kebab-case kind you took from the boundary's tag in step 1. That is what groups this command with every other endpoint over the same entity in `/docs`; a per-slice tag renders a flat list of one-endpoint sections. For a command that creates its own entity the tag is the entity being created: `POST /users/register` is tagged `users`. A webhook ingress is the exception — it is tagged `webhooks`, per step 3. Reuse the exact spelling an existing slice already uses for that entity — `grep '"tags"' docs/openapi.json` — or the two render as separate groups. The slice name is carried by `operation_id`, never by the tag.
+5. **Tag the router with the entity, not the slice** — `tags=["licences"]`, the same pluralised kebab-case kind you took from the boundary's tag in step 1. That is what groups this command with every other endpoint over the same entity in `/docs`; a per-slice tag renders a flat list of one-endpoint sections. A webhook ingress is the exception: `references/webhook.md`. Reuse the exact spelling an existing slice already uses for that entity — `grep '"tags"' docs/openapi.json` — or the two render as separate groups. The slice name is carried by `operation_id`, never by the tag.
 
 ### Then choose the actor rule
 
@@ -519,124 +407,7 @@ async def snake_case({SliceName})(
 
 A command with no field besides the path id takes no request model and no `body` parameter.
 
-### A creating command's route
-
-The route mints the id, the request model has no id field, and the body of the 201 holds the id and nothing else. It reads the id from the slice **after** `run_command()`, so a retry answers with the original one.
-
-```python
-from typing import Annotated
-from uuid import UUID, uuid4
-
-from fastapi import APIRouter, Depends, Response, status
-
-from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).slice import (
-    {SliceName}Slice,
-)
-from snake_case({ProjectName}).shared import (
-    COMMAND_RESPONSES,
-    ApiModel,
-    IdempotencyKey,
-    {ProjectName}App,
-    command_response,
-    get_application,
-    run_command,
-)
-
-router = APIRouter(tags=["licences"])
-
-
-class {SliceName}Request(ApiModel):
-    """Request body for the {SliceName} command."""
-
-    holder: str
-
-
-class {SliceName}Response(ApiModel):
-    """The new licence's id."""
-
-    licence_id: UUID
-
-
-@router.post(
-    "/licences/issue",
-    status_code=status.HTTP_201_CREATED,
-    response_model={SliceName}Response,
-    responses=COMMAND_RESPONSES,
-    operation_id="snake_case({SliceName})",
-)
-async def snake_case({SliceName})(
-    body: {SliceName}Request,
-    key: IdempotencyKey,
-    app: Annotated[{ProjectName}App, Depends(get_application)],
-) -> Response:
-    """{One-line description of the endpoint}."""
-    recorded, slice_ = run_command(
-        app,
-        lambda: {SliceName}Slice(
-            licence_id=uuid4(),
-            idempotency_key=key,
-            **body.model_dump(),
-        ),
-    )
-    return command_response(
-        recorded,
-        slice_,
-        {SliceName}Response(licence_id=slice_.licence_id),
-    )
-```
-
-### A webhook's route
-
-No `IdempotencyKey`: `webhook_key()` derives the key from the sender's delivery id, named by the header you pass it, and the route's path. A missing id, or one over 255 characters, answers 400. Nothing is echoed, and there is no response body.
-
-```python
-from typing import Annotated
-from uuid import UUID  # noqa: TC003
-
-from fastapi import APIRouter, Depends, Response, status
-
-from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({SliceName}).slice import (
-    {SliceName}Slice,
-)
-from snake_case({ProjectName}).shared import (
-    WEBHOOK_RESPONSES,
-    ApiModel,
-    {ProjectName}App,
-    command_response,
-    get_application,
-    run_command,
-    webhook_key,
-)
-
-router = APIRouter(tags=["webhooks"])
-
-
-class DogRegisteredWebhook(ApiModel):
-    """What the sender reports about a dog it registered."""
-
-    dog_id: str  # The sender's id, kept as it came.
-    name: str
-
-
-@router.post(
-    "/webhooks/dog-registered",
-    status_code=status.HTTP_202_ACCEPTED,
-    response_class=Response,
-    responses=WEBHOOK_RESPONSES,
-    operation_id="snake_case({SliceName})",
-)
-async def snake_case({SliceName})(
-    body: DogRegisteredWebhook,
-    key: Annotated[UUID, Depends(webhook_key("webhook-id"))],
-    app: Annotated[{ProjectName}App, Depends(get_application)],
-) -> Response:
-    """{One-line description of the endpoint}."""
-    recorded, slice_ = run_command(
-        app,
-        lambda: {SliceName}Slice(idempotency_key=key, **body.model_dump()),
-    )
-    return command_response(recorded, slice_, status_code=status.HTTP_202_ACCEPTED)
-```
+A command that creates its own entity, and a webhook, each replace this route template: `references/creating.md` or `references/webhook.md`. The notes below apply to all three.
 
 Notes on the templates:
 
@@ -650,7 +421,6 @@ Notes on the templates:
 - **`command_response()` answers.** `do()` returns the position of the last event recorded, or 0 when nothing was, and the response carries it in `X-Sequence-Position`, never in the body. A replay answers like the original. A command that recorded nothing and replayed nothing answers 204.
 - **Clients need the position for read-your-writes.** It is the value `wait_for_tracked_position(context_name, position, timeout=...)` waits for, and what a caller sends to a view as `X-Sequence-Position-AtLeast` to poll for the write becoming visible — the two halves of the contract in `build-state-view/SKILL.md` → *The position contract*.
 - **`status_code` is `HTTP_201_CREATED`, never `HTTP_200_OK`.** A command that succeeds appends events to the log, which is a creation whatever the slice's verb suggests.
-- **A webhook answers `HTTP_202_ACCEPTED` instead — the one exception, and it is about who did the work.** The route records the *external* event; the domain's own command is issued afterwards by the automation that follows it. It declares `WEBHOOK_RESPONSES` and passes 202 to `command_response()` as well as to the decorator. Do not generalise this: an ordinary command's work *is* done when it answers.
 - **`responses=` starts from `COMMAND_RESPONSES`.** Add the 404 when the route verifies an id, and override the 409's description with the slugs of the errors the slice raises, so that they reach `docs/openapi.json`.
 - **A route with no body declares `response_class=Response`**, and one with a body `response_model=`.
 - **The actor rule goes in `dependencies=[...]`, not in the handler.** The check completes inside the dependency, so the handler never receives the `Principal` and cannot start branching on it. The caller's identity reaches the recorded events, and scopes the idempotency tag, through the dependency's metadata, not through anything this route does.
@@ -766,23 +536,7 @@ def test_snake_case({SliceName})_refuses_a_reused_key() -> None:
 - **One test per verified id**, with a history that lacks that entity, ending in `.then_raises(NotFoundError)`. For a command that names two ids, give the events of the one and leave out the other's.
 - Cross-entity isolation can't be tested here (`.build-kit/CLAUDE.md` explains why GWT rejects out-of-boundary histories). Prove it in the **integration suite**: post two commands with different entity ids and assert both succeed.
 
-For a creating command, the replay test shows that a retry takes the original id. Its history is the earlier event under another id, as a request mints a new one:
-
-```python
-def test_snake_case({SliceName})_replay_takes_the_original_id() -> None:
-    """The retry mints an id of its own, and answers with the first."""
-    original, key = uuid4(), uuid4()
-    tag = f"idempotency:{key}"
-    prior = Tagged(
-        decision={EventName}(licence_id=original, holder="Ada"),
-        tags=[f"licence:{original}", tag],
-        metadata={IDEMPOTENCY_TAG_KEY: tag},
-    )
-
-    slice_ = given(prior).when({SliceName}Slice(uuid4(), "Ada", key)).then()
-
-    assert slice_.licence_id == original
-```
+A creating command adds a replay test: `references/creating.md`.
 
 ---
 
@@ -939,57 +693,7 @@ def test_snake_case({SliceName})_missing_field_answers_422(
 
 The URL, the fields and the slug are the worked example again — use what you chose in Steps 3 and 4.
 
-A **creating** route's response holds only the minted id, and the same test finds that id on the recorded event:
-
-```python
-def test_snake_case({SliceName})_answers_the_minted_id(
-    client: TestClient,
-    dcb_app: {ProjectName}App,
-) -> None:
-    """The body is the id alone, and the event carries it."""
-    response = client.post("/licences/issue", json={"holder": "Ada"}, headers=_key())
-
-    assert response.status_code == 201
-    assert int(response.headers[POSITION_HEADER]) > 0
-    (recorded,) = dcb_app.events.read()
-    assert response.json() == {"licenceId": str(recorded.decision.licence_id)}
-    assert f"licence:{recorded.decision.licence_id}" in recorded.tags
-```
-
-Its replay test asserts that both responses have the same body, and that one event was recorded.
-
-A **webhook** is tested for its 202, and for a redelivery that replays:
-
-```python
-def test_snake_case({SliceName})_redelivery_replays(
-    client: TestClient,
-    dcb_app: {ProjectName}App,
-) -> None:
-    """One delivery id records once, and is accepted both times."""
-    delivery = {"webhook-id": "msg_1"}
-    body = {"dogId": "dog-42", "name": "Rex"}
-
-    first = client.post("/webhooks/dog-registered", json=body, headers=delivery)
-    again = client.post("/webhooks/dog-registered", json=body, headers=delivery)
-
-    assert (first.status_code, again.status_code) == (202, 202)
-    assert again.headers[POSITION_HEADER] == first.headers[POSITION_HEADER]
-    assert len(list(dcb_app.events.read())) == 1
-
-
-@pytest.mark.parametrize("delivery", [{}, {"webhook-id": "x" * 256}])
-def test_snake_case({SliceName})_needs_a_delivery_id(
-    client: TestClient,
-    delivery: dict[str, str],
-) -> None:
-    """Missing or over-long answers 400."""
-    body = {"dogId": "dog-42", "name": "Rex"}
-
-    response = client.post("/webhooks/dog-registered", json=body, headers=delivery)
-
-    assert response.status_code == 400
-    assert response.json()["type"] == "delivery_id_invalid"
-```
+A creating route and a webhook have tests of their own, in `references/creating.md` and `references/webhook.md`.
 
 **A guarded route needs two more tests than the ones above**: a **401** with no `Authorization` header at all, and a **403** as the wrong actor. Every authenticated request in the module shows which actor it speaks for, sending the headers from the auth fixtures in `tests/integration/conftest.py` beside its key — the `client` fixture itself stays anonymous. For a destructive command, arrange the history that would have made it **succeed** before asserting the 403; otherwise the test passes on a precondition failure and would keep passing with the rule removed. Assert `response.json()["detail"]` too, so the two refusal reasons cannot be confused for one another.
 

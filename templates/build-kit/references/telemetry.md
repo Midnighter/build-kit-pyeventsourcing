@@ -25,18 +25,10 @@ from them at code-generation time, never carried separately.
 | `snake_case({ProjectName})` | the single top-level package under `src/` — **confirm it on disk** rather than deriving a name that is not there | `my_project` |
 | `{ProjectAuthor}` | `name` from `[project] authors` — copy the exact spelling already used by existing modules | `A. N. Author` |
 | `{YYYY}` | the current year, matching the headers on existing modules | `2026` |
-| `{Context}` | the bounded context in PascalCase, from the slice definition's `context` field. `snake_case({Context})` is the sub-package under `context/` in the project package | `Kennel` → `src/my_project/context/kennel/` |
 | `{SliceName}` | the slice title in PascalCase | `RegisterDog` |
-| `{EventName}` | any event `Decision` in `context/snake_case({Context})/events.py` — the tests only need one that exists | `DogRegistered` |
 
 The Example column is a worked illustration only — every value comes from the project you
 are in, never from this table.
-
-**When a context shares the project's name, the package path repeats it** —
-`src/my_project/context/my_project/` for a `MyProject` context inside `MyProject`. That is
-expected, not a mistake to correct: `{Context}` is resolved from the slice definition, and
-the two segments mean different things even when they spell the same. Do not collapse them
-to one.
 
 Every file below still needs the copyright header and docstrings the pre-commit hooks
 enforce — they are present in these templates, unlike the abbreviated ones in the build
@@ -445,9 +437,8 @@ the `telemetry` extra and is absent from every test environment, so the suite ex
 no-op path an unconfigured deployment actually takes. Do not add the SDK to a test env in
 order to assert on spans — construct an in-memory provider inside the test instead.
 
-Substitute any one of the project's own event types for `{EventName}`; the two fixture slices
-only need a real `Decision` to emit and a boundary to violate, so the first slice built is
-always a fine source for it.
+The two fixture slices select and emit an event the module defines itself, so the tests need
+none of the project's events and can be created before the first slice.
 
 ```python
 # Copyright {YYYY} {ProjectAuthor}
@@ -480,10 +471,9 @@ from eventsourcing import (
     get_metadata,
     set_metadata,
 )
-from eventsourcing.pydantic import CommandSlice
+from eventsourcing.pydantic import CommandSlice, Decision
 from opentelemetry import trace
 
-from snake_case({ProjectName}).context.snake_case({Context}).events import {EventName}
 from snake_case({ProjectName}).shared import (
     CORRELATION_ID_KEY,
     {ProjectName}App,
@@ -497,12 +487,16 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
+class _Traced(Decision):
+    """An event with no fields, for the fixture slices to select and emit."""
+
+
 class _SilentSlice(CommandSlice):
     """A command slice that runs successfully without recording anything."""
 
     def consistency_boundary(self) -> Selector:
         """Return a selector scoped to an entity that never existed."""
-        return Selector(types=[{EventName}], tags=["entity:never-created"])
+        return Selector(types=[_Traced], tags=["entity:never-created"])
 
     def execute(self) -> None:
         """Record no event at all."""
@@ -513,14 +507,13 @@ class _RecordingSlice(CommandSlice):
 
     def consistency_boundary(self) -> Selector:
         """Return a selector scoped to this slice's own entity."""
-        return Selector(types=[{EventName}], tags=["entity:traced"])
+        return Selector(types=[_Traced], tags=["entity:traced"])
 
     def execute(self) -> None:
         """Emit a single event."""
         self.trigger_event(
-            {EventName},
+            _Traced,
             ["entity:traced"],
-            # ... the event's own fields
         )
 
 
