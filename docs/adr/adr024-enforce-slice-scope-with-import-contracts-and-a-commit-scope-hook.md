@@ -2,6 +2,7 @@
 
 - Date: 2026-12-31
 - Status: ACCEPTED
+- Amended by [ADR033 - Organize a generated package into contexts and shared modules](adr033-organize-a-generated-package-into-contexts-and-shared-modules.md), 2027-01-02: Moves contexts under a `context` package and horizontal code behind a `shared` package, and replaces the import contracts with seven that also keep bounded contexts apart and stop shared code and `health` from importing slices.
 - Author: Moritz E. Beber
 
 ## Decision
