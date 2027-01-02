@@ -16,7 +16,7 @@ Placeholders below follow the build skills: `{ProjectName}` is `[project] name` 
 
 ## Pre-commit compliance rules
 
-**A slice commit holds one slice and nothing else.** The `build-kit-commit-scope` hook checks every commit that touches a slice folder (`src/{package}/context/{context}/slice/{slice}/`): no file outside that slice, its tests and the shared files the skills edit; no change to `pyproject.toml`, the lock files or anything under `src/{package}/shared/`; and an acceptance test per specification. When it rejects a file as out of scope, unstage it and commit it separately. Missing shared runtime goes first, as a `chore:`, and a command slice an automation has to build goes first too, as its own commit. `npx @eventmodelers/cli run-checks` runs the same checks before you stage.
+**A slice commit holds one slice and nothing else.** The `build-kit-commit-scope` hook checks every commit that touches a slice folder (`src/{package}/context/{context}/slice/{slice}/`): no file outside that slice, its tests and the shared files the skills edit; no change to `pyproject.toml`, the lock files or anything under `src/{package}/shared/`; and an acceptance test per specification. When it rejects a file as out of scope, unstage it and commit it separately. Missing shared runtime goes first, as a `chore:`. `npx @eventmodelers/cli run-checks` runs the same checks before you stage.
 
 **Bounded contexts never import each other, slices never import each other, and only `main.py` and `worker.py` import slices.** Those two wire slices in, each importing their routers or processors. A slice takes shared code from `snake_case({ProjectName}).shared`, never from a module inside it. An automation therefore cannot react to another context's event by importing its class: it needs a translation into its own context. The `hatch-architecture-check` hook runs the import contracts in `pyproject.toml`, which reject each of these.
 
@@ -180,17 +180,17 @@ The shared runtime and the entrypoints are these modules under `src/snake_case({
 | `shared/telemetry.py` | setup |
 | `shared/application.py` | setup |
 | `shared/view.py` | setup |
+| `shared/supervisor.py` | setup |
 | `main.py` | setup |
 | `worker.py` | setup |
-| `projection.py` | the first time a projection slice is built (see *Projection runners*) |
-| `health.py` | the first time a slice registers a **supervisor** (see *Supervising projections*) |
+| `health.py` | the first time a slice registers a **processor** in `main.py` (see *Supervising projections*) |
 | `shared/auth.py` | the first time a slice's screen names an **actor** to enforce (see *Authentication and authorisation*) |
 
-Each is written **once** per project and is never a per-slice artefact. The last three are deferred to first use, because each is dead code until the board asks for it — but Step 0 still checks for them, and a slice that finds one missing creates it before the slice, not alongside it.
+Each is written **once** per project and is never a per-slice artefact. The last two are deferred to first use, because each is dead code until the board asks for it — but Step 0 still checks for them, and a slice that finds one missing creates it before the slice, not alongside it.
 
-`health.py` holds the `/livez` and `/readyz` routes, and the slice that registers the **first** supervisor adds it, whatever that slice's type. The routes have nothing to report until a supervisor exists, and a supervisor without them is a projection that can die unobserved. See *Supervising projections* → *The `/livez` and `/readyz` routes*.
+`health.py` holds the `/livez` and `/readyz` routes, and the slice that registers the **first** processor adds it, whatever that slice's type. The routes have nothing to report until a processor exists, and a processor without them can die unobserved. See *Supervising projections* → *The `/livez` and `/readyz` routes*.
 
-**Shared modules import each other by module path; everything else imports from `shared`.** Inside `shared/`, import a sibling as `from snake_case({ProjectName}).shared.metadata import ...`, in any direction that makes no cycle, and never from `snake_case({ProjectName}).shared` itself: such an import fails or works depending on the order of the re-exports. Everything outside `shared/` (the entrypoints, `projection.py`, the slices and the tests) imports from `snake_case({ProjectName}).shared`.
+**Shared modules import each other by module path; everything else imports from `shared`.** Inside `shared/`, import a sibling as `from snake_case({ProjectName}).shared.metadata import ...`, in any direction that makes no cycle, and never from `snake_case({ProjectName}).shared` itself: such an import fails or works depending on the order of the re-exports. Everything outside `shared/` (the entrypoints, the slices and the tests) imports from `snake_case({ProjectName}).shared`.
 
 1. **Resolve every `TODO` placeholder in `pyproject.toml`.** `grep -n TODO pyproject.toml` to find them all: `[project] name`, `description`, `authors`; `packages = ["src/TODO"]` and `version-file = "src/TODO/_version.py"`; `[tool.coverage.paths] source`/`omit`; `[tool.ruff] exclude`; `[tool.ruff.lint.isort] known-first-party`; `pyrefly check src/TODO`; `[tool.importlinter] root_package` and the contracts' `modules`, `protected_modules`, `allowed_importers`, `containers`, `source_modules`, `forbidden_modules` and `ancestors`; `[tool.fastapi] entrypoint` and the `openapi` script's `TODO.main`; and the four `--cov=TODO` occurrences in the `unit-tests`/`acceptance-tests`/`integration-tests`/`documentation-tests` scripts. Never create `src/snake_case({ProjectName})/_version.py` by hand — `hatch-vcs` generates it at build time and it's gitignored.
 2. **Create `src/snake_case({ProjectName})/__init__.py` and `src/snake_case({ProjectName})/context/__init__.py`** — each a copyright header plus a one-line module docstring, naming the package and saying that it holds the bounded contexts. The layers contract names `context`, so it exists before the first context does.
@@ -360,7 +360,200 @@ Each is written **once** per project and is never a per-slice artefact. The last
        )
    ```
    `{ProjectName}App.default_context_name` is a **class** attribute, so `materialized_position` reads it without an application instance — which is what lets a materialized view's route keep depending on its view alone, with no `get_application`. Never re-declare that string in a route.
-9. **Create `src/snake_case({ProjectName})/shared/__init__.py`** — the one import path for shared code outside `shared/`. It re-exports every public name of the modules above with a redundant alias, which tells ruff a re-export from an unused import. A public name added to a shared module gets its line here in the same commit.
+9. **Create `src/snake_case({ProjectName})/shared/supervisor.py`** — what runs every event processor, in the API and in the worker. Slices only add a line to `main.py` and `worker.py`. See *Projection runners* and *Supervising projections* below.
+   ```python
+   import contextlib
+   import logging
+   import math
+   import threading
+   from typing import TYPE_CHECKING, Any
+
+   from eventsourcing.common import ClosingContextManager
+   from eventsourcing.popo import POPODcbRecorder, POPOTrackingRecorder
+   from eventsourcing.projection import GenericDownstreamDcbPolicy
+
+   from snake_case({ProjectName}).shared.application import {ProjectName}App
+   from snake_case({ProjectName}).shared.telemetry import instrument_recorder
+
+   if TYPE_CHECKING:
+       from collections.abc import Callable
+
+       from eventsourcing import ReadModelPolicy
+       from eventsourcing.persistence.common import AbstractTrackingRecorder
+       from eventsourcing.projection import EventProcessor
+       from eventsourcing.pydantic import DownstreamDcbPolicy
+
+   MAX_FAILURES = 10
+   _FIRST_DELAY = 0.1
+
+   logger = logging.getLogger(__name__)
+
+
+   def processor_app(app: {ProjectName}App) -> {ProjectName}App:
+       """Return an application that a processor may own and close."""
+       if isinstance(app.recorder, POPODcbRecorder):
+           return app  # The only in-memory store, and closing it does nothing.
+       dedicated = {ProjectName}App()
+       instrument_recorder(dedicated)
+       return dedicated
+
+
+   def _tracked_position(processor: EventProcessor[Any, Any]) -> int | None:
+       """Return the position of the last event the processor tracked."""
+       recorder = processor.downstream
+       if isinstance(recorder, GenericDownstreamDcbPolicy):
+           recorder = recorder.app.recorder
+       return recorder.max_tracked_position(processor.name)
+
+
+   def supervise(
+       name: str,
+       build: Callable[[], EventProcessor[Any, Any]],
+       stopping: threading.Event,
+       *,
+       max_failures: int = MAX_FAILURES,
+   ) -> bool:
+       """Run a processor, rebuilding it after errors; return True on giving up."""
+       failures = 0
+       position: int | None = None  # The last tracked position seen.
+       while not stopping.is_set():
+           try:
+               with build() as processor:
+                   if stopping.is_set():  # `stop()` may have missed this one.
+                       processor.stop()
+                   try:
+                       if failures:
+                           # Forget them as soon as the processor makes progress.
+                           processor.wait_for(
+                               0 if position is None else position + 1,
+                               timeout=math.inf,
+                           )
+                           failures = 0
+                       processor.run_forever()
+                   finally:
+                       # Read before `with` closes the recorder, if it answers.
+                       with contextlib.suppress(Exception):
+                           if (tracked := _tracked_position(processor)) != position:
+                               position, failures = tracked, 0
+           except Exception:
+               if stopping.is_set():  # `stop()` makes `run_forever()` raise.
+                   break
+               failures += 1
+               logger.exception(
+                   "Processor %s failed (%d of %d)",
+                   name,
+                   failures,
+                   max_failures,
+               )
+               if failures >= max_failures:
+                   return True
+               stopping.wait(_FIRST_DELAY * 2 ** (failures - 1))
+       return False
+
+
+   class Processors(ClosingContextManager):
+       """The event processors of one process, each on a supervising thread."""
+
+       def __init__(self, app: {ProjectName}App, *, worker: bool = False) -> None:
+           self.view_stores: dict[str, AbstractTrackingRecorder] = {}
+           self.ended = threading.Event()  # Set when a supervising thread ends.
+           self._app = app
+           self._worker = worker
+           # Over an in-memory event store, the API runs every processor.
+           self._in_memory_store = isinstance(app.recorder, POPODcbRecorder)
+           self._policies: list[ReadModelPolicy[Any, Any]] = []
+           self._threads: list[threading.Thread] = []
+           self._running: dict[str, EventProcessor[Any, Any]] = {}
+           self._gave_up: set[str] = set()
+           self._ended: set[str] = set()
+           self._stopping = threading.Event()
+
+       def add_view[TView: AbstractTrackingRecorder](
+           self,
+           name: str,
+           create_policy: Callable[[], ReadModelPolicy[Any, TView]],
+       ) -> TView:
+           """Register a materialized view and return what its routes read."""
+           policy = create_policy()
+           self._policies.append(policy)  # A dropped policy closes its pool.
+           view = policy.read_model
+           self.view_stores[name] = view
+           if isinstance(view, POPOTrackingRecorder):
+               if not self._worker:
+                   self.start(name, lambda: policy.process(processor_app(self._app)))
+           elif self._worker or self._in_memory_store:
+               self.start(
+                   name,
+                   lambda: create_policy().process(processor_app(self._app)),
+               )
+           return view
+
+       def add_automation(
+           self,
+           name: str,
+           create_policy: Callable[[{ProjectName}App], DownstreamDcbPolicy[Any]],
+       ) -> None:
+           """Register an automation."""
+           if self._worker or self._in_memory_store:
+               self.start(
+                   name,
+                   lambda: create_policy(processor_app(self._app)).process(
+                       processor_app(self._app),
+                       processor_name=name,
+                   ),
+               )
+
+       def start(
+           self,
+           name: str,
+           build: Callable[[], EventProcessor[Any, Any]],
+           *,
+           max_failures: int = MAX_FAILURES,
+       ) -> None:
+           """Supervise what `build` returns on a thread of its own."""
+
+           def build_and_keep() -> EventProcessor[Any, Any]:
+               processor = self._running[name] = build()
+               return processor
+
+           def run() -> None:
+               try:
+                   if supervise(
+                       name,
+                       build_and_keep,
+                       self._stopping,
+                       max_failures=max_failures,
+                   ):
+                       self._gave_up.add(name)
+               finally:
+                   self._ended.add(name)
+                   self.ended.set()
+
+           thread = threading.Thread(target=run, name=name, daemon=True)
+           thread.start()
+           self._threads.append(thread)
+
+       def gave_up(self) -> list[str]:
+           """Return the processors that failed too often to keep rebuilding."""
+           return sorted(self._gave_up)
+
+       def died(self) -> list[str]:
+           """Return those whose thread ended without giving up or being stopped."""
+           if self._stopping.is_set():
+               return []
+           return sorted(self._ended - self._gave_up)
+
+       def close(self) -> None:
+           """Stop every processor, then close the policies that routes read."""
+           self._stopping.set()
+           for processor in list(self._running.values()):
+               processor.stop()
+           for thread in self._threads:
+               thread.join()
+           for policy in self._policies:
+               policy.close()
+   ```
+10. **Create `src/snake_case({ProjectName})/shared/__init__.py`** — the one import path for shared code outside `shared/`. It re-exports every public name of the modules above with a redundant alias, which tells ruff a re-export from an unused import. A public name added to a shared module gets its line here in the same commit.
    ```python
    from snake_case({ProjectName}).shared.api import (
        POSITION_HEADER as POSITION_HEADER,
@@ -386,6 +579,12 @@ Each is written **once** per project and is never a per-slice artefact. The last
        new_correlation_id as new_correlation_id,
        sanitise_correlation_id as sanitise_correlation_id,
    )
+   from snake_case({ProjectName}).shared.supervisor import (
+       MAX_FAILURES as MAX_FAILURES,
+       Processors as Processors,
+       processor_app as processor_app,
+       supervise as supervise,
+   )
    from snake_case({ProjectName}).shared.telemetry import (
        TRACER_NAME as TRACER_NAME,
        command_span as command_span,
@@ -406,7 +605,7 @@ Each is written **once** per project and is never a per-slice artefact. The last
        view_headers as view_headers,
    )
    ```
-10. **Create `src/snake_case({ProjectName})/main.py`** — a minimal bootstrap lifespan. Do **not** reach for `AsyncExitStack`/`ProjectionSupervisor` yet; that upgrade happens later, the first time a projection is added (see *Lifespan ownership* and *Supervising projections* below).
+11. **Create `src/snake_case({ProjectName})/main.py`** — the lifespan opens the application and then `Processors`, which runs whichever registered processors belong in the API (see *Projection runners*).
    ```python
    from collections.abc import AsyncIterator
    from contextlib import asynccontextmanager
@@ -415,6 +614,7 @@ Each is written **once** per project and is never a per-slice artefact. The last
 
    from snake_case({ProjectName}).shared import (
        MetadataMiddleware,
+       Processors,
        {ProjectName}App,
        configure_telemetry,
        instrument_app,
@@ -424,10 +624,12 @@ Each is written **once** per project and is never a per-slice artefact. The last
 
    @asynccontextmanager
    async def lifespan(app: FastAPI) -> AsyncIterator[dict]:
-       """Construct the process-wide application for the lifetime of the app."""
+       """Run the application and this process's event processors."""
        with {ProjectName}App() as dcb_app:
            instrument_recorder(dcb_app)
-           yield {"dcb_app": dcb_app}
+           with Processors(dcb_app) as processors:
+               # Each slice with a processor registers it here and in worker.py.
+               yield {"dcb_app": dcb_app, "processors": processors}
 
 
    def create_app() -> FastAPI:
@@ -438,25 +640,52 @@ Each is written **once** per project and is never a per-slice artefact. The last
        app.add_middleware(MetadataMiddleware)
        return app
    ```
-   Two orderings are load-bearing: `configure_telemetry()` comes **first** in `create_app()`, because `instrument_app` does nothing unless it finds the state that call sets; and `instrument_recorder(dcb_app)` comes **after** the application is constructed, because `recorder` is set in `__init__`. When the lifespan is later upgraded to an `AsyncExitStack`, `instrument_recorder(dcb_app)` moves to immediately after `stack.enter_context({ProjectName}App())`, on the same principle.
+   Two orderings are load-bearing: `configure_telemetry()` comes **first** in `create_app()`, because `instrument_app` does nothing unless it finds the state that call sets; and `instrument_recorder(dcb_app)` comes **after** the application is constructed, because `recorder` is set in `__init__`.
 
-   Each slice's own build step adds its `include_router` line inside `create_app()` — that's the only per-slice edit to this file.
-11. **Create `src/snake_case({ProjectName})/worker.py`** — the entrypoint that compose runs as the `worker` service, and that the import contracts name. There is no durable event processor yet, so it idles until stopped, which keeps the service from restarting in a loop.
+   A slice's build step adds its `include_router` line inside `create_app()` and, if it has a processor, its registration inside the lifespan. `health.py`'s router goes last, added with the project's first processor.
+12. **Create `src/snake_case({ProjectName})/worker.py`** — the entrypoint that compose runs as the `worker` service, and that the import contracts name. It runs the durable processors until it is stopped, and exits with status 1 if one fails for good. With none registered it idles, which keeps the service from restarting in a loop.
    ```python
+   import logging
    import signal
+   import sys
+   import threading
+
+   from eventsourcing.popo import POPODcbRecorder
+
+   from snake_case({ProjectName}).shared import (
+       Processors,
+       {ProjectName}App,
+       configure_telemetry,
+       instrument_recorder,
+   )
 
 
    def main() -> None:
-       """Wait until the orchestrator stops the process."""
-       stop_signals = {signal.SIGINT, signal.SIGTERM}
-       signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
-       signal.sigwait(stop_signals)
+       """Run the durable event processors until stopped or until one fails."""
+       logging.basicConfig(level=logging.INFO)
+       configure_telemetry()
+       with {ProjectName}App() as dcb_app:
+           if isinstance(dcb_app.recorder, POPODcbRecorder):
+               msg = "The event store is in memory, so the API runs every processor."
+               sys.exit(msg)
+           instrument_recorder(dcb_app)
+           stopped = threading.Event()
+           for signum in (signal.SIGINT, signal.SIGTERM):
+               signal.signal(signum, lambda *_: stopped.set())
+           with Processors(dcb_app, worker=True) as processors:
+               # Each slice with a processor registers it here and in main.py.
+               while not stopped.is_set() and not processors.ended.wait(0.5):
+                   pass
+               failed = processors.gave_up() + processors.died()
+       if failed:
+           msg = f"The worker stopped after a processor failed: {', '.join(failed)}"
+           sys.exit(msg)
 
 
    if __name__ == "__main__":
        main()
    ```
-12. **Create `tests/integration/conftest.py`** with the shared `client` fixture only — slice-specific fixtures (ids, seeded histories) belong in each slice's own test module, not here.
+13. **Create `tests/integration/conftest.py`** with the shared `client` fixture only — slice-specific fixtures (ids, seeded histories) belong in each slice's own test module, not here.
    ```python
    from collections.abc import Iterator
 
@@ -472,15 +701,213 @@ Each is written **once** per project and is never a per-slice artefact. The last
        with TestClient(create_app()) as client:
            yield client
    ```
-13. **Create `tests/unit/test_metadata.py`** and **`tests/integration/test_metadata.py`** — both in `.build-kit/references/metadata.md`. The unit tests pin the pure functions and the seeding rules; the middleware needs the integration suite, because `httpx` lives in the `integration` dependency group and because the claim worth testing — that the contextvar reaches the *route handler* — needs a live ASGI stack to be worth anything.
-14. **Create `tests/unit/test_telemetry.py`** — also in `.build-kit/references/telemetry.md`. These are real tests of real logic, not placeholders: they pin the no-op path, the idempotence of `instrument_recorder`, and that no wrapper swallows an exception. They must pass **without** `opentelemetry-sdk` installed, which is what proves the no-op path.
-15. **Create `tests/unit/test_view.py`** — real tests too, and the cheapest place to pin the position contract, since `is_behind` and `view_headers` are pure functions. Cover every branch: no `at_least` given, `current is None`, `current < at_least`, `current == at_least`, `current > at_least`, and that `view_headers(None)` omits `X-Sequence-Position` while still carrying `Cache-Control`. The two `None` cases mean opposite things — "no precondition" versus "nothing processed yet" — and a test that only exercises one of them will not catch them being collapsed.
+14. **Create `tests/unit/test_metadata.py`** and **`tests/integration/test_metadata.py`** — both in `.build-kit/references/metadata.md`. The unit tests pin the pure functions and the seeding rules; the middleware needs the integration suite, because `httpx` lives in the `integration` dependency group and because the claim worth testing — that the contextvar reaches the *route handler* — needs a live ASGI stack to be worth anything.
+15. **Create `tests/unit/test_telemetry.py`** — also in `.build-kit/references/telemetry.md`. These are real tests of real logic, not placeholders: they pin the no-op path, the idempotence of `instrument_recorder`, and that no wrapper swallows an exception. They must pass **without** `opentelemetry-sdk` installed, which is what proves the no-op path.
+16. **Create `tests/unit/test_view.py`** — real tests too, and the cheapest place to pin the position contract, since `is_behind` and `view_headers` are pure functions. Cover every branch: no `at_least` given, `current is None`, `current < at_least`, `current == at_least`, `current > at_least`, and that `view_headers(None)` omits `X-Sequence-Position` while still carrying `Cache-Control`. The two `None` cases mean opposite things — "no precondition" versus "nothing processed yet" — and a test that only exercises one of them will not catch them being collapsed.
 
     Also assert that **every documented response declares `X-Sequence-Position`** — the 200 and 425 in `VIEW_RESPONSES`, plus `NOT_FOUND_RESPONSE` — and that `VIEW_RESPONSES` holds *only* those two status codes, so 404 stays opt-in for the views that genuinely have an absence case. This is not busywork over a constant: a header the routes send but the spec omits is invisible to every generated client, and **no request-level test can catch it**, because the response the route actually returns is correct. The omission is only visible in `docs/openapi.json`, which nothing else asserts on.
-16. **Create `tests/unit/test_command.py`** — assert that `COMMAND_RESPONSES` declares `X-Sequence-Position`, an integer, on the 201. As for views, a header the routes send but the spec omits is invisible to every generated client, and no request-level test can catch it.
-17. **Fill in the remaining `TODO` placeholders** in `README.md`, `mkdocs.yml`, and `docs/index.md` with the project's display name, in `compose.yaml` with its kebab-case name (`container_name`, `OTEL_SERVICE_NAME`, `POSTGRES_USER`, and the `pg_isready -U` user) and the `TODO_PERSISTENCE_MODULE` prefix with `{ProjectName}App`'s context name in upper case (the class name, `{PROJECTNAME}APP`, unless it sets `default_context_name`), and in the production `Dockerfile`'s `uvicorn --factory TODO.main:create_app` and in the `compose.yaml` `worker` service's `TODO.worker` with the package name. None of them block the checks, but resolve them as part of setup rather than leaving them for later.
+17. **Create `tests/unit/test_command.py`** — assert that `COMMAND_RESPONSES` declares `X-Sequence-Position`, an integer, on the 201. As for views, a header the routes send but the spec omits is invisible to every generated client, and no request-level test can catch it.
+18. **Create `tests/unit/test_supervisor.py`** — real tests of `supervise()`, over an in-memory store and a view that can be told to stop answering, as a store does during an outage.
+   ```python
+   import queue
+   import threading
+   from concurrent.futures import Future, ThreadPoolExecutor
+   from typing import TYPE_CHECKING, Any, override
 
-Do not create placeholder tests as part of this setup — see *Test layout* below. None of `tests/unit/test_metadata.py`, `tests/integration/test_metadata.py`, `tests/unit/test_telemetry.py`, `tests/unit/test_view.py`, or `tests/unit/test_command.py` is one.
+   import pytest
+   from eventsourcing import ReadModelPolicy, Tagged, TrackingInfo
+   from eventsourcing.popo import POPOTrackingRecorder
+   from eventsourcing.pydantic import Decision
+   from eventsourcing.utils import get_topic
+
+   from snake_case({ProjectName}).shared import {ProjectName}App, supervise
+
+   if TYPE_CHECKING:
+       from collections.abc import Iterator
+
+       from eventsourcing.projection import EventProcessor
+
+
+   class _Probed(Decision):
+       """An event only these tests record."""
+
+       number: int
+       outage: bool = False
+
+
+   class _View(POPOTrackingRecorder):
+       """A view whose tracked position cannot be read while it is unreachable."""
+
+       unreachable = False
+
+       @override
+       def max_tracked_position(self, context_name: str) -> int | None:
+           if self.unreachable:
+               raise ConnectionError
+           return super().max_tracked_position(context_name)
+
+
+   class _Policy(ReadModelPolicy[Tagged[Decision], _View]):
+       """Fail each event as many times as `failing` says, then track it."""
+
+       topics = (get_topic(_Probed),)
+       failing: dict[int, int]
+       processed: queue.Queue[int]
+
+       @override
+       def process_event(
+           self,
+           envelope: Tagged[Decision],
+           tracking: TrackingInfo,
+       ) -> None:
+           decision = envelope.decision
+           assert isinstance(decision, _Probed)
+           if self.failing.get(decision.number, 0):
+               self.failing[decision.number] -= 1
+               self.read_model.unreachable = decision.outage
+               msg = f"event {decision.number}"
+               raise ConnectionError(msg)
+           self.read_model.insert_tracking_info(tracking)
+           self.processed.put(decision.number)
+
+
+   class _Supervised:
+       """One processor under `supervise()`, on a thread of its own."""
+
+       def __init__(self, app: {ProjectName}App) -> None:
+           self.app = app
+           self.policy = _Policy.construct(_View)
+           self.policy.failing = {}
+           self.policy.processed = queue.Queue()
+           self.builds = 0
+           self.processor: EventProcessor[Any, Any] | None = None
+           self.stopping = threading.Event()
+           self.pool = ThreadPoolExecutor(max_workers=1)
+
+       def build(self) -> EventProcessor[Any, Any]:
+           """Build the processor again, with its view reachable."""
+           self.builds += 1
+           self.policy.read_model.unreachable = False
+           self.processor = self.policy.process(self.app)
+           return self.processor
+
+       def run(self, max_failures: int = 10) -> Future[bool]:
+           """Start supervising."""
+           return self.pool.submit(
+               supervise,
+               "probe",
+               self.build,
+               self.stopping,
+               max_failures=max_failures,
+           )
+
+       def record(self, number: int, *, outage: bool = False) -> None:
+           """Record an event for the processor."""
+           decision = _Probed(number=number, outage=outage)
+           self.app.events.append([Tagged(decision=decision, tags=["probe:1"])])
+
+       def processed(self) -> int:
+           """Return the number of the next event processed."""
+           return self.policy.processed.get(timeout=5)
+
+       def stop(self) -> None:
+           """Shut down as `Processors` does."""
+           self.stopping.set()
+           if self.processor is not None:
+               self.processor.stop()
+           self.pool.shutdown()
+
+
+   @pytest.fixture
+   def supervised() -> Iterator[_Supervised]:
+       """Provide a processor to supervise, and stop it afterwards."""
+       with {ProjectName}App() as app:
+           probe = _Supervised(app)
+           yield probe
+           probe.stop()
+
+
+   def test_supervise_rebuilds_after_an_error(supervised: _Supervised) -> None:
+       """The event that failed is delivered to a new processor."""
+       supervised.policy.failing = {1: 1}
+       supervised.record(1)
+
+       supervised.run()
+
+       assert supervised.processed() == 1
+       assert supervised.builds == 2
+
+
+   def test_supervise_resets_the_count_when_the_position_advances(
+       supervised: _Supervised,
+   ) -> None:
+       """Three failures do not reach a limit of two when events get through."""
+       supervised.policy.failing = {1: 1, 2: 1, 3: 1}
+       for number in (1, 2, 3):
+           supervised.record(number)
+
+       run = supervised.run(max_failures=2)
+
+       assert [supervised.processed() for _ in range(3)] == [1, 2, 3]
+       assert supervised.builds == 4
+       assert not run.done()
+
+
+   def test_supervise_does_not_add_one_outage_to_the_next(
+       supervised: _Supervised,
+   ) -> None:
+       """Progress clears the count even if the position was unreadable before."""
+       supervised.policy.failing = {1: 1, 2: 1}
+       run = supervised.run(max_failures=2)
+       supervised.record(1, outage=True)
+       assert supervised.processed() == 1
+       supervised.stopping.wait(1)  # Time for the supervisor to see the progress.
+
+       supervised.record(2, outage=True)
+
+       assert supervised.processed() == 2
+       assert not run.done()
+
+
+   def test_supervise_gives_up_without_progress(supervised: _Supervised) -> None:
+       """An event that always fails ends supervision at the limit."""
+       supervised.policy.failing = {2: 100}
+       supervised.record(1)
+       supervised.record(2)
+
+       run = supervised.run(max_failures=3)
+
+       assert run.result(timeout=5) is True
+       assert supervised.builds == 3
+
+
+   def test_supervise_exits_cleanly_on_stop(supervised: _Supervised) -> None:
+       """One processor keeps running until stopped, which is not a failure."""
+       run = supervised.run()
+       supervised.record(1)
+       assert supervised.processed() == 1
+       supervised.stopping.wait(0.5)  # Time to stop on its own, if it would.
+
+       supervised.stop()
+
+       assert run.result(timeout=5) is False
+       assert supervised.builds == 1
+   ```
+19. **Create `tests/unit/test_worker.py`** — the worker refuses an in-memory event store, which is what an unconfigured environment selects.
+   ```python
+   import pytest
+
+   from snake_case({ProjectName}).worker import main
+
+
+   def test_worker_refuses_an_in_memory_event_store() -> None:
+       """The API runs every processor over such a store, so the worker exits."""
+       with pytest.raises(SystemExit, match="in memory"):
+           main()
+   ```
+20. **Fill in the remaining `TODO` placeholders** in `README.md`, `mkdocs.yml`, and `docs/index.md` with the project's display name, in `compose.yaml` with its kebab-case name (`container_name`, `OTEL_SERVICE_NAME`, `POSTGRES_USER`, and the `pg_isready -U` user) and the `TODO_PERSISTENCE_MODULE` prefix with `{ProjectName}App`'s context name in upper case (the class name, `{PROJECTNAME}APP`, unless it sets `default_context_name`), and in the production `Dockerfile`'s `uvicorn --factory TODO.main:create_app` and in the `compose.yaml` `worker` service's `TODO.worker` with the package name. None of them block the checks, but resolve them as part of setup rather than leaving them for later.
+
+Do not create placeholder tests as part of this setup — see *Test layout* below. None of `tests/unit/test_metadata.py`, `tests/integration/test_metadata.py`, `tests/unit/test_telemetry.py`, `tests/unit/test_view.py`, `tests/unit/test_command.py`, `tests/unit/test_supervisor.py`, or `tests/unit/test_worker.py` is one.
 
 ## Building a Slice
 
@@ -727,55 +1154,106 @@ The polling is the **client's** job, on whatever interval it likes. The server a
 
 ### Projection runners
 
-Runners are **threads in the API process**. This is not a design choice: the library ships no multiprocessing runner, and POPO subscriptions are strictly process-local (`POPOApplicationRecorder` keeps listeners as `threading.Event` objects in process memory). Cross-process subscription is possible only on Postgres via `LISTEN`/`NOTIFY`, and nothing implements it.
+A materialized view is a `ReadModelPolicy` and an automation is a `DownstreamDcbPolicy`. The library's `EventProcessor` runs either one on threads of its own, and closing it closes its upstream application and its policy. Where a processor runs depends on where its state lives, so the backend each one resolves decides it. No setting chooses the split.
 
-- **Never let a runner construct its own application.** `ProjectionRunner` calls `application_class(env=env)` internally, giving it a private store; under POPO that store is invisible to the routes writing through `{ProjectName}App`, so the view never updates and an automation never sees its trigger. Use `BaseProjectionRunner`, which takes an already-constructed `app`.
-- **`BaseProjectionRunner.__exit__` unconditionally calls `self.app.close()`,** with no flag or hook to prevent it. `SharedAppProjectionRunner` in `src/snake_case({ProjectName})/projection.py` overrides `__exit__` wholesale to drop that one call. Under POPO `close()` is a no-op so the bug is invisible; on Postgres it closes a connection pool that **cannot be reopened** (`PoolClosed` on every later request).
-- **That override reaches into four private attributes** (`_stop_thread`, `_subscription`, `_processing_thread`, `_thread_error`) of an alpha library. It lives in exactly one hand-written module so a version bump has one place to audit.
-- **Write the upgrade tripwire in the same step as `projection.py`** — `tests/unit/test_projection.py`, asserting that exiting a runner does **not** close the shared application. Assert on the `close()` call itself (wrap `app.close` and check it was never invoked), not merely that the app still works: under POPO `close()` is a no-op, so a reintroduced close passes every behavioural check and only surfaces on Postgres, where the pool cannot reopen. A tripwire you have not seen fail is not a tripwire — add `self.app.close()` to the override, watch the test fail, then take it out again.
-- **Constructing a runner starts it.** `__init__` subscribes at `gt=tracking_recorder.max_tracking_id(...)` and starts both threads; `__enter__` only enters the subscription. There is no deferred start.
-- **Enter every runner before it can be exited.** `__exit__` exits the subscription, and a subscription that was never entered raises `ProgrammingError: Not already entered subscription context manager`. So whatever builds a runner enters it at once: the supervisor stores `factory().__enter__()`, both at start and on every restart, never the bare `factory()`.
-- **A view owns a *second* connection pool, and nothing in the library closes it.** `create_view()` resolves its own `InfrastructureFactory` from the projection-scoped environment, so under Postgres it builds a `PostgresDatastore` entirely separate from the one `{ProjectName}App` holds. Give the abstract `{SliceName}View` a concrete no-op `close()` — not an abstract one, since the lifespan calls it without knowing which backend it built — override it on the Postgres implementation with `self.datastore.close()`, and register it in the lifespan as `stack.callback(view.close)` **before** `stack.enter_context(supervisor)`, so it runs after the supervisor has stopped every thread still writing through that pool. Under POPO the whole thing is a no-op, which is precisely why the leak survives every test suite.
-- **The view is the stable identity, not the runner.** Restarts replace the runner but keep the view, so the view is what goes in lifespan state, what routes depend on, and what tests `wait()` on. Build it once with `create_view()`; `create_runner(app, view)` may be called repeatedly.
-- **Lifespan ownership**: the application is entered **first** so it closes **last**; the supervisor is entered after it and torn down before it. Both are *sync* context managers — use `AsyncExitStack.enter_context`, not `enter_async_context`.
+| Processor state | Runs in | Copies |
+|---|---|---|
+| In-memory view | every API process whose routes read it | one per process, each replaying from the start at startup |
+| Postgres view | the worker | one per deployment |
+| Automation over a durable event store | the worker | one per deployment |
+| Anything, when the event store is in memory | the API | one |
+
+The last row covers the test suites and `fastapi dev` without compose. An in-memory event store cannot be shared between processes, so the worker refuses to start on one. With a durable store, a stopped worker leaves Postgres views and automations standing still while the API stays healthy.
+
+**Register every processor in both `main.py`'s lifespan and `worker.py`'s `main()`, with the same call.** The `Processors` registry in `shared/supervisor.py` starts it only where the table says.
+
+```python
+# Inside `with Processors(...) as processors:`, in main.py and in worker.py.
+snake_case({SliceName})_view = processors.add_view(
+    "snake_case({SliceName})",
+    create_snake_case({SliceName})_policy,
+)
+processors.add_automation(
+    "snake_case({AutomationName})",
+    {AutomationName}Policy,
+)
+```
+
+`main.py` also yields each view under its own key, for the routes to read; `worker.py` drops what `add_view` returns. A slice exports what these calls take, under its own names:
+
+- **A view exports `create_policy()`**, which picks the view class by the view's persistence module and returns `{SliceName}Policy.construct(view_class)`. The policy sets `default_context_name = "snake_case({SliceName})"`, which prefixes its settings and names its tables.
+- **An automation exports its policy class**, which takes only the application. The command it issues lives in the automation's own slice package, next to the policy (ADR030), so nothing passes it in.
+
+The registry builds each processor like this, afresh at every restart:
+
+| Processor | Each build | Each build reuses |
+|---|---|---|
+| In-memory view | `policy.process(processor_app(app))` | the policy, and so the view the routes hold |
+| Postgres view | `create_policy().process(processor_app(app))` | nothing |
+| Automation | `create_policy(processor_app(app)).process(processor_app(app), processor_name=name)` | nothing |
+
+- **A processor owns the application it closes.** `processor_app()` returns the shared `{ProjectName}App` over an in-memory store, where closing does nothing, and a new application over a durable one. Never hand a processor the lifespan's durable application: its connection closes with the processor, and every route that uses it fails.
+- **A closed Postgres policy stays closed.** Closing it closes the view's connection pool for good, so each build makes a new one. Closing an in-memory view's policy does nothing, so one policy serves the whole process.
+- **A reader keeps its policy, not only the `read_model`.** A route that reads a Postgres view holds a policy that never processes. Once that policy is garbage-collected, it closes itself and the pool with it. `Processors` holds every view policy until shutdown; code that builds one elsewhere, such as a test, keeps it in a variable.
+- **In-memory view methods validate before they mutate.** A rebuild replays the failed event into the same dictionary, which does not roll back as a Postgres transaction does. Do everything that can raise first, `_assert_tracking_uniqueness` included, then change the state and record the tracking position.
+- **Every policy whose tracking lands in a shared recorder passes its own `processor_name`.** `process()` defaults it to the upstream application's name. Automations track in the event store, so `add_automation` passes the registered name. A view has a recorder of its own and keeps the default, which is the name `materialized_position` reads.
+- **A Postgres view is selected in compose.** Set `upper_snake_case({SliceName})_PERSISTENCE_MODULE: "eventsourcing.postgres"` in the environment that the `app` and `worker` services share.
+- **Lifespan ownership**: the application is entered **first** so it closes **last**. `Processors` is entered inside it, so every processor stops before the event store closes.
 
 ### Supervising projections
 
-One unhandled exception in `process_event` **permanently kills** the processing thread — no retry, no restart — and the error stays hidden in `_thread_error` until the next `wait()`/`run_forever()`/`__exit__`. Left alone, that is a silently stale view.
+One exception from `process_event` or `policy()` stops the processor without writing the tracking position. Nothing restarts it, and its view goes stale in silence. So `supervise(name, build, stopping)` runs every processor, in the API and in the worker: it builds the processor, runs `run_forever()` inside `with`, and after an error backs off and builds again. The new processor resumes at the tracked position, so the failed event is delivered again.
 
-- **One process-wide `ProjectionSupervisor`** owns a single watchdog thread over every registered projection. It probes with `run_forever(timeout=0)` (non-blocking; re-raises the stored error) and rebuilds dead runners via the registered factory.
-- **A restart resumes where the dead runner stopped.** Tracking is committed atomically with each view mutation, so a fresh runner over the same view subscribes at `max_tracking_id` — no loss, no replay from zero.
-- **Count restarts by position, not by count.** If `max_tracking_id` advanced since the last death the projection made progress, so reset the counter; unchanged means the same poison event, so increment. Without this, unrelated transient faults accumulate and eventually stop a healthy projection for good.
-- **Past `max_restarts`, stop and report.** The runner stays dead and surfaces in `supervisor.failures()`, which both `/livez` and `/readyz` turn into a 503. A view frozen at a known position is honest; one that skipped an event is silently wrong forever.
-- **Do not wrap `process_event` in a blanket `try/except`.** Swallowing an event and advancing past it diverges the view from the log permanently while health checks still report 200. Automations keep their targeted guard around the *command port* (`_fire`), where the lingering ledger entry is itself the signal — which only holds while entries linger for one reason, so `_fire` discards the entry when the command's own idempotency guard says the work already landed.
-- **The watchdog is a thread, not an asyncio task,** because tearing a runner down makes two unbounded `Thread.join()` calls and may block on a dead database socket. On the event loop that would stall every request; on a thread it degrades one projection.
-- **Health routes report; they never restart.** Recovery is the supervisor's job, so health checks stay free of side effects. Expose the watchdog's own liveness as `is_watching()` alongside `failures()` — a supervisor that has stopped watching is invisible to `failures()` by construction.
+- **Failures count while the tracked position stands still**, whatever the exception type. A UmaDB outage surfaces as `umadb._umadb.CancelledByServerError`, not `OperationalError`, so a loop that retries only the latter would let it end the processor. Progress resets the count.
+- **Progress clears the count at once**, not only at the next failure. A store that is down cannot report the position, so after a failure the supervisor waits for the rebuilt processor to move past the last one it read. One outage's failures then never add to the next one's.
+- **At `MAX_FAILURES` it gives up.** With 10 failures and delays that double from 0.1s, that takes about 51s plus the time each attempt takes. The API then answers `/livez` and `/readyz` with 503. The worker stops its other processors and exits with status 1, so `restart: unless-stopped` replaces it. A poison event makes an automation give up this way, and so can separate outages with no event processed between them.
+- **Shutdown sets `stopping` and calls `stop()` on each running processor.** `run_forever()` then raises `CancelledByUserError`, a clean exit. Never call `run_forever(timeout=0)`: it stops a live processor.
+- **Do not wrap `process_event` or `policy()` in a blanket `try/except`.** Swallowing an event diverges the state from the log for good while health checks still report 200. An automation catches only its domain's refusals, returning `None` or a failure slice so that tracking advances.
+- **Health routes report; they never restart.** Recovery is the supervisor's job, so health checks stay free of side effects.
+- **The worker has no health routes.** Its health is whether its process runs: a poison event shows as a worker that keeps restarting and a growing lag.
 
 #### The `/livez` and `/readyz` routes
 
-**The slice that registers the first supervisor also adds these routes** — whichever slice type it happens to be. A supervisor with no health surface is the failure it exists to prevent: past `max_restarts` the runner stays dead, and without this the process answers every request happily while the view sits frozen. If an earlier slice already added them, leave them exactly as they are.
+**The first slice that registers a processor in `main.py` also adds these routes**, whatever its type. A processor with no health surface can die unobserved. If an earlier slice already added them, leave them as they are.
 
 **They are two routes, not one, because an orchestrator asks two questions with two different remedies.** A single probe answers both and so answers neither actionably.
 
 | | `/livez` | `/readyz` |
 |---|---|---|
-| Event store unreachable | 200 | 503 — `event_store` |
-| A projection's own store unreachable | 200 | 503 — `view:<name>` |
-| Terminal projection failure (`supervisor.failures()`) | 503 | 503 — `<name>` |
-| Watchdog thread dead | 503 | 200 |
+| Event store unreachable | 200 | 503: `event_store` |
+| A view store the API reads is unreachable | 200 | 503: `view:<name>` |
+| A processor given up on (`processors.gave_up()`) | 503 | 503: `<name>` |
+| A supervising thread died (`processors.died()`) | 503 | 200 |
 
-- **`/livez` — "restart me."** Only unrecoverable in-process state: a runner past `max_restarts` (a fresh process rebuilds it from `max_tracking_id`, so a restart *is* the recovery), or a watchdog thread that has died (nothing will restart a projection from here on, and `failures()` stays empty through the rot because nothing is left to observe a death). It never touches any store.
-- **`/readyz` — "drain me."** Whether this instance can serve correct traffic right now: the same terminal failures, plus a live round trip to the event store *and to every registered projection's store*. Restarting a replica does not bring a store back, and a restart loop across every replica during an outage is strictly worse than every replica sitting unready.
-- **What makes `/livez`'s store-blindness honest is the remedy, not a startup handshake.** Do **not** add a reachability probe to the lifespan: a backend that cannot open its store already raises out of `{ProjectName}App()`, so a misconfigured URI fails startup without one, and the only thing a retry loop there buys is a boot-ordering window a container restart already provides. Liveness covers in-process rot a restart fixes; a dependency outage is not that, whenever it starts.
-- **Probe every registered projection, not a named backend.** Each projection resolves its own infrastructure from a name-scoped environment, so each may hold a connection of its own — and two projections against the same database still get separate pools. Iterate `supervisor.tracking_recorders()` and call `materialized_position(recorder)` on each, deduplicating by `id(getattr(recorder, "datastore", recorder))` so recorders sharing a datastore are one round trip. A new projection is then covered by registering it, with no edit here.
-- **Collect every failure into one 503 body rather than short-circuiting.** An operator reading it during an outage wants the whole list; naming one dependency and stopping reads as "only this one broke". Namespace the projection keys (`view:<name>`) so they cannot collide with the bare names `failures()` uses.
-- **`head()` and `max_tracking_id()` returning `None` is success.** It means the store is reachable and has nothing yet. Only an exception means unreachable — the same `None`-guarding trap as in *Instrumentation*.
-- **Close the response model's `status` field** (`HealthResponse`, an `ApiModel` like every response model) — `Literal["alive", "ready"]`, not `str`. An open string publishes no contract, so a typo in a return value breaks every generated client with nothing to catch it.
-- **Projection lag is not a readiness condition.** Keep it an observable gauge (below); per-request staleness is already the read side's job via `X-Current-Position` / `X-Position-AtLeast` → 425. A lag threshold is a policy guess that flaps under write bursts and can pull every replica at once during a backlog.
+- **`/livez` means "restart me".** It fails only on in-process state that a restart repairs: a processor given up on, which a fresh process resumes from its tracked position, or a supervising thread that ended without giving up or being stopped. It never touches a store.
+- **`/readyz` means "drain me".** It asks whether this instance can serve correct traffic now: the processors given up on, plus a round trip to the event store and to every view store the API reads. Restarting a replica does not bring a store back, and a restart loop across every replica during an outage is worse than every replica sitting unready.
+- **Do not add a reachability probe to the lifespan.** A backend that cannot open its store already raises out of `{ProjectName}App()` or `add_view`, and a container restart covers boot ordering.
+- **Probe every registered view, not a named backend.** Each view resolves its own infrastructure, so each may hold a connection of its own. Stores that share a datastore are one round trip, and registering a view covers it with no edit here.
+- **Collect every failure into one 503 body** rather than stopping at the first. During an outage the operator wants the whole list. `view:` keeps a store apart from the processor of the same name.
+- **`head()` and `max_tracked_position()` returning `None` is success.** The store answered and has nothing yet.
+- **Close the response model's `status` field** with `Literal["alive", "ready"]`, not `str`, so that a typo in a return value cannot reach a generated client.
+- **Projection lag is not a readiness condition.** Keep it a gauge (below); per-request staleness is already the read side's job through `X-Sequence-Position-AtLeast` and 425. A lag threshold flaps under write bursts and can pull every replica at once during a backlog.
 
-Unlike a single `/healthz`, these no longer fit as closures in `create_app()`: give them their own `src/snake_case({ProjectName})/health.py` with a router, `include_router`'d last, exactly like a slice's.
+Give the routes their own `src/snake_case({ProjectName})/health.py`:
 
 ```python
+"""Liveness and readiness probes."""
+
+import logging
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+
+from snake_case({ProjectName}).shared import (
+    ApiModel,
+    Processors,
+    {ProjectName}App,
+    get_application,
+    materialized_position,
+)
+
+logger = logging.getLogger(__name__)
+
 router = APIRouter(tags=["infrastructure"])
 
 
@@ -785,61 +1263,149 @@ class HealthResponse(ApiModel):
     status: Literal["alive", "ready"]
 
 
-def get_supervisor(request: Request) -> ProjectionSupervisor:
-    """Return the process-wide projection supervisor from FastAPI request state."""
-    return request.state.projection_supervisor
+def get_processors(request: Request) -> Processors:
+    """Return this process's processors from FastAPI request state."""
+    return request.state.processors
 
 
 @router.get("/livez", response_model=HealthResponse, operation_id="livez")
 async def livez(
-    supervisor: Annotated[ProjectionSupervisor, Depends(get_supervisor)],
+    processors: Annotated[Processors, Depends(get_processors)],
 ) -> HealthResponse:
     """Report whether this process can still recover on its own."""
-    # ... failures() -> 503, then is_watching() -> 503 ...
+    if failed := processors.gave_up() + processors.died():
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=failed)
+    return HealthResponse(status="alive")
 
 
 @router.get("/readyz", response_model=HealthResponse, operation_id="readyz")
-def readyz(  # deliberately sync — see below
+def readyz(  # Sync on purpose: every probe blocks on a socket.
     app: Annotated[{ProjectName}App, Depends(get_application)],
-    supervisor: Annotated[ProjectionSupervisor, Depends(get_supervisor)],
+    processors: Annotated[Processors, Depends(get_processors)],
 ) -> HealthResponse:
     """Report whether this instance can serve correct traffic right now."""
-    # ... failures() -> 503, then head() and every registered projection's
-    # tracking recorder, each guarded, collected into one 503 ...
+    failed = processors.gave_up()
+    try:
+        app.recorder.head()
+    except Exception:
+        logger.exception("The event store did not answer")
+        failed.append("event_store")
+    probed: set[int] = set()
+    for name, view in processors.view_stores.items():
+        datastore = id(getattr(view, "datastore", view))
+        if datastore in probed:
+            continue
+        probed.add(datastore)
+        try:
+            materialized_position(view)
+        except Exception:
+            logger.exception("The store of view %s did not answer", name)
+            failed.append(f"view:{name}")
+    if failed:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=failed)
+    return HealthResponse(status="ready")
 ```
 
-`request.state.projection_supervisor` is the key the lifespan yields — the route reads the supervisor, never a runner and never a view. `Request`, and any type used in a live `Annotated` parameter annotation, must be imported at runtime rather than under `TYPE_CHECKING`, or FastAPI mistakes `Request` for a query parameter and the route 422s; see *FastAPI / Pydantic gotchas*. Being operational routes they keep flat paths and are exempt from the addressing convention in *API addressing*.
+Include its router **last** in `create_app()`, after every slice's: `app.include_router(health_router)`. `Request`, and any type in a live `Annotated` parameter annotation, is imported at runtime, or FastAPI mistakes `Request` for a query parameter and the route answers 422; see *FastAPI / Pydantic gotchas*. Being operational routes, they keep flat paths and are exempt from *API addressing*.
 
-**`readyz` is `def`, not `async def`, on purpose.** Every probe it makes is blocking socket I/O, and on the event loop a hung socket would stall every request in the process — the same reasoning that makes the watchdog a thread rather than a task. FastAPI runs a sync handler in the threadpool, so a hung probe degrades one worker instead. `livez` stays `async def`; it only reads in-memory state.
+**`readyz` is `def`, not `async def`, on purpose.** On the event loop a hung socket would stall every request in the process. FastAPI runs a sync handler in the threadpool, so a hung probe ties up one worker thread instead. `livez` stays `async def`; it only reads in-memory state.
 
-**Bound the probe, or the threadpool is no safer than the event loop.** An unreachable projection store makes this route *slow*, not instantaneous, and by a wider margin than it looks: `max_tracking_id` is wrapped in `@retry(max_attempts=10, wait=0.2)`, and each attempt blocks for the connection-pool checkout timeout — `POSTGRES_CONNECT_TIMEOUT`, which defaults to **30s**. The probe's worst case is therefore **that timeout times ten** — minutes at the default, seconds once the timeout is set low. The shape is what matters; the exact seconds depend on the deployment, so measure them there rather than trusting a number written here. A low timeout still names the dependency in the 503: shortening the probe costs no diagnostic value. Two things break at the default, not one:
+**Bound the probe, or the threadpool is no safer than the event loop.** An unreachable Postgres view store makes this route slow, and by a wider margin than it looks: `max_tracked_position` is wrapped in `@retry(max_attempts=10, wait=0.2)`, and each attempt blocks for the connection-pool checkout timeout, `POSTGRES_CONNECT_TIMEOUT`, which defaults to **30s**. The worst case is **that timeout times ten**: minutes at the default, seconds once the timeout is low. The exact figure depends on the deployment, so measure it there. Two things break at the default:
 
-- The container probe times out first, so the clean 503 naming the dependency is replaced by an opaque timeout naming nothing.
-- Worse, an orchestrator polling every few seconds stacks probes that each pin a threadpool worker for minutes. The pool is finite (AnyIO defaults to 40), so a *dependency* outage becomes a *total* outage — the routes still serving correctly from the event store queue behind dead probes. That is precisely the failure the liveness/readiness split exists to prevent, reintroduced one layer down.
+- The container probe times out first, so an opaque timeout replaces the 503 that names the dependency.
+- An orchestrator polling every few seconds stacks probes that each pin a threadpool worker for minutes. The pool is finite (AnyIO defaults to 40), so a dependency outage becomes a total outage: the routes that still serve from the event store queue behind dead probes.
 
 So set the connect timeout deliberately in deployment config and size the probe timeout above the resulting worst case. Raise them together or neither.
 
-Register each view's lag as an observable gauge alongside it. That is the metric distinguishing "healthy" from "running but hopelessly behind", which `failures()` alone cannot tell you:
+Alongside the routes, each view's lag is an observable gauge, which tells "healthy" apart from "running but far behind". Create it where the lifespan holds `dcb_app` and `processors`:
 
 ```python
-head = app.recorder.head()
-tracked = view.max_tracking_id(app.context_name)
-if head is not None and tracked is not None:
-    yield Observation(head - tracked, {"projection": "snake_case({SliceName})"})
+def observe_lag(_: CallbackOptions) -> Iterator[Observation]:
+    head = dcb_app.recorder.head()
+    for name, view in processors.view_stores.items():
+        tracked = materialized_position(view)
+        if head is not None and tracked is not None:
+            yield Observation(head - tracked, {"processor": name})
+
+
+metrics.get_meter(TRACER_NAME).create_observable_gauge(
+    "eventsourcing.processor.lag",
+    callbacks=[observe_lag],
+)
 ```
 
-**Both calls return `int | None`.** Before the projection has processed anything its lag is *undefined*, not zero — skip the observation rather than reporting a fake backlog the moment the process starts.
+Skip the observation while either position is `None`: the lag is then undefined, not zero. The value is an upper bound, because `head` also counts the event types a view's `topics` filter out. `configure_telemetry()` installs no meter provider, so the gauge exports nothing until the project adds one.
 
-**Cover the 503 in `tests/integration/`.** A health route that has only ever been observed returning 200 is not known to work; this is the one path that matters, and it is unreachable through any other endpoint.
+**Cover the 503 in `tests/integration/test_health.py`.** A health route only ever seen to answer 200 is not known to work. Add the file with `health.py`. It registers a policy that raises on the app's own registry, so the real supervisor gives up and the real routes report it:
 
-It is also unreachable through the app's *own* supervisor, and that is by design rather than an oversight: an automation guards its command port (`_fire`) precisely so a poison command never kills the processing thread, so no request sequence can drive the real wiring terminal. Don't try to defeat that guard. Instead:
+```python
+"""Integration tests for the liveness and readiness probes."""
 
-1. Build a **second, entirely real** `ProjectionSupervisor` over its own application — real supervisor, real `SharedAppProjectionRunner`, real watchdog thread, real restart-counting. Nothing is mocked except the projection itself, whose `process_event` raises unconditionally.
-2. Register it with `max_restarts=0` and `poll_interval=0.1`, so one genuine exception is enough to give up for good and the watchdog notices in a tenth of a second.
-3. Append one triggering event, then wait for the watchdog. The poisoned view never inserts tracking, so it never advances — `pytest.raises(TimeoutError)` around `view.wait(..., notification_id=1, timeout=2)` is a blocking, non-busy way to hand it wall-clock time. Assert on `supervisor.failures()` before touching the route, so a failure here is distinguishable from a routing bug.
-4. Substitute it for the app's own via `client.app_state["projection_supervisor"] = supervisor` — `app_state` is the same mutable dict the lifespan populates and the `client` fixture already reads, so the route under test is the genuine one from `main.py`, reading `request.state.projection_supervisor` exactly as in production.
+from typing import TYPE_CHECKING, override
 
-Two things to be plain about in the test's own docstring: the 503 path never flows through the supervisor `main.py` constructs, and step 3 costs the full timeout (~2s) on every green run, because the timeout *is* the synchronisation.
+import pytest
+from eventsourcing import Tagged
+from eventsourcing.pydantic import Decision, DownstreamDcbPolicy
+from eventsourcing.utils import get_topic
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
+
+
+class _Probed(Decision):
+    """An event only these tests record."""
+
+
+class _Poisoned(DownstreamDcbPolicy[Tagged[Decision]]):
+    """Fail on every delivery."""
+
+    topics = (get_topic(_Probed),)
+
+    @override
+    def policy(self, envelope: Tagged[Decision]) -> None:
+        msg = "poisoned"
+        raise RuntimeError(msg)
+
+
+def test_probes_succeed_while_every_processor_runs(client: TestClient) -> None:
+    """Both probes answer 200."""
+    assert client.get("/livez").json() == {"status": "alive"}
+    assert client.get("/readyz").json() == {"status": "ready"}
+
+
+def test_probes_report_a_processor_given_up_on(client: TestClient) -> None:
+    """Both probes name it."""
+    app = client.app_state["dcb_app"]
+    processors = client.app_state["processors"]
+    processors.start(
+        "poisoned",
+        lambda: _Poisoned(app).process_self(processor_name="poisoned"),
+        max_failures=1,
+    )
+
+    app.events.append([Tagged(decision=_Probed(), tags=["probe:1"])])
+    assert processors.ended.wait(timeout=5)
+
+    for path in ("/livez", "/readyz"):
+        response = client.get(path)
+        assert response.status_code == 503
+        assert response.json() == {"detail": ["poisoned"]}
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_only_liveness_reports_a_dead_supervising_thread(client: TestClient) -> None:
+    """A thread that ended on its own fails `/livez` alone."""
+
+    def build() -> None:
+        raise SystemExit  # Not an `Exception`, so it ends the thread.
+
+    processors = client.app_state["processors"]
+    processors.start("dead", build)
+    assert processors.ended.wait(timeout=5)
+
+    assert client.get("/livez").status_code == 503
+    assert client.get("/readyz").status_code == 200
+```
 
 ### Projections (materialized views)
 

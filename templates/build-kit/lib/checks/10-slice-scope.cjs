@@ -7,7 +7,8 @@
 
 // pyeventsourcing: shared files a slice may add or edit.
 const ALLOWED_EXCEPTIONS = [
-  /^src\/[^/]+\/main\.py$/, // router, view and supervisor registration
+  /^src\/[^/]+\/main\.py$/, // router and processor registration
+  /^src\/[^/]+\/worker\.py$/, // processor registration
   /^tests\/integration\/conftest\.py$/, // shared ids and auth fixtures
   /^docs\/openapi\.json$/, // regenerated from create_app()
   /^\.build-kit\/\.slices\//, // ui-baseline.json, and the board data the run loop rewrites
@@ -16,8 +17,7 @@ const ALLOWED_EXCEPTIONS = [
 
 // pyeventsourcing: shared runtime a slice creates only if absent. Changing an existing one is its own commit.
 const NEW_FILES_ONLY = [
-  /^src\/[^/]+\/(projection|health)\.py$/,
-  /^tests\/unit\/test_projection\.py$/,
+  /^src\/[^/]+\/health\.py$/,
   /^tests\/integration\/test_health\.py$/,
 ];
 
