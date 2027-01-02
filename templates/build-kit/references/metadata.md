@@ -410,7 +410,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from eventsourcing import get_metadata
 from fastapi import FastAPI, status
@@ -420,6 +420,7 @@ from snake_case({ProjectName}).shared import (
     CORRELATION_ID_HEADER,
     CORRELATION_ID_KEY,
     CREATED_AT_KEY,
+    IDEMPOTENCY_KEY_HEADER,
     POSITION_HEADER,
     MetadataMiddleware,
 )
@@ -492,7 +493,10 @@ def test_a_command_records_the_requests_correlation_id(
     response = client.post(
         "{CommandPath}",
         json={CommandBody},
-        headers={CORRELATION_ID_HEADER: "corr-1"},
+        headers={
+            CORRELATION_ID_HEADER: "corr-1",
+            IDEMPOTENCY_KEY_HEADER: str(uuid4()),
+        },
     )
 
     assert response.status_code == status.HTTP_201_CREATED, response.text
