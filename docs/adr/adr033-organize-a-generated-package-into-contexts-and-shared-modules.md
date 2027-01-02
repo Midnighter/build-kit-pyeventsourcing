@@ -62,6 +62,8 @@ type = "layers"
 containers = ["TODO"]
 exhaustive = true
 layers = ["main | worker", "(health)", "context", "shared"]
+# hatch-vcs writes `_version.py` into the package when the project is installed.
+exhaustive_ignores = ["_version"]
 
 [[tool.importlinter.contracts]]
 name = "Everything outside shared imports it through the package."
@@ -93,7 +95,7 @@ In our tests these contracts caught:
 - code outside `shared/` importing `{package}.shared.view` instead of `{package}.shared`;
 - a shared module importing `{package}.shared`.
 
-They passed a clean project, a project with a context added and no configuration changed, and a fresh project with only `main.py`, `worker.py` and no contexts.
+They passed a clean project, a project with a context added and no configuration changed, and a fresh project with only `main.py`, `worker.py` and no contexts. The layers contract ignores `_version`, the module hatch-vcs writes into the package root on install, which an exhaustive contract would otherwise reject in every installed project.
 
 The `forbidden` contract guards against a runtime failure that no other contract sees. A shared module that runs `from {package}.shared import X` while `shared/__init__.py` is still executing failed with a circular `ImportError` when `X` was bound later in `__init__.py`, and worked silently when it was bound earlier. `acyclic_siblings` checks 10 generations below its ancestors by default, so it also catches a cycle between shared modules, which would fail at runtime too. We do not fix an order among the shared modules with a second layers contract: acyclicity keeps them importable, and a fixed order would need upkeep whenever a module moves.
 
