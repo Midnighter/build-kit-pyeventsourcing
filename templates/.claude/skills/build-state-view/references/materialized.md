@@ -548,7 +548,7 @@ class {EntryName}Response(ApiModel):
     operation_id="snake_case({SliceName})",
     responses={**VIEW_RESPONSES, status.HTTP_404_NOT_FOUND: NOT_FOUND_RESPONSE},
 )
-async def snake_case({SliceName})(
+def snake_case({SliceName})(
     dog_id: Annotated[UUID, Path(alias="dogId")],
     response: Response,
     view: Annotated[{SliceName}View, Depends(get_snake_case({SliceName})_view)],
@@ -578,6 +578,12 @@ async def snake_case({SliceName})(
 
 Notes on the template:
 
+- **The route is `def`, not `async def`.** A Postgres view answers
+  `get_entries` and `max_tracked_position` with blocking queries, which in an
+  `async def` route would stall the event loop for every other request. FastAPI
+  runs a `def` route in its thread pool. Keep it `def` for an in-memory view too,
+  so switching the backend never changes the route. Dependencies such as the
+  `require_*` rule stay `async def`; FastAPI runs them on the loop either way.
 - **No `@lru_cache`'d factory here.** There is nothing to cache — the view is a
   long-lived object built once by the lifespan, not something a dependency
   function constructs per call.
