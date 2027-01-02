@@ -94,7 +94,7 @@ From the slice definition, extract:
 
 ### The trigger belongs to this context
 
-The automation subscribes to events declared in its own context's `events.py`. Contexts are independent, so it **never imports another context's event classes**, and never reaches them by a topic string or a dynamic import either. A `TRANSLATION` slice whose trigger is an event of its own context, such as an external event that a webhook recorded, is built exactly like any other automation. If the board draws the trigger in *another* context, the automation needs a translation into this one first. This skill does not build that crossing, so use `/request-feedback`.
+The automation subscribes to events declared in its own context's `events.py`. Contexts are independent, so it **never imports another context's event classes**, and never reaches them by a topic string or a dynamic import either. A `TRANSLATION` slice whose trigger is an event of its own context, such as an external event that a webhook recorded, is built exactly like any other automation. If the board draws the trigger in *another* context, the automation needs a translation into this one first. How contexts communicate depends on the project, such as a webhook, a shared integration event or a message bus, so this skill does not build that crossing: use `/request-feedback` and ask.
 
 ### Placeholder grammar
 
@@ -493,7 +493,7 @@ from snake_case({ProjectName}).context.snake_case({Context}).slice.snake_case({S
 
 - **`Processors` decides where it runs** (ADR028): in the worker over a durable event store, in the API over an in-memory one. It builds the policy and its processor over `processor_app()`, runs them under `supervise()`, and rebuilds them after an error. The slice does none of that. Registered in `main.py` only, the automation never runs in production while every test stays green.
 - **The registered name is where the position is tracked**, and it is each automation's own. It is also the name in `/readyz`, the logs and the spans. **Renaming it starts over.**
-- **A new automation handles every trigger already recorded**, from the start of the log. If the model means only new ones, that is a rule the command or a query must enforce; ask rather than guess.
+- **A new automation handles every trigger already recorded**, from the start of the log. On a project that already has that history, ask whether the automation should act on it; the answer depends on the project. If only new triggers count, that is a rule the command or a query must enforce; ask rather than guess.
 - **Run one copy**: do not scale the `worker` service. A second copy's append fails on `IntegrityError`, so no command is recorded twice, but both make any external call.
 - **The project's first processor adds the health routes**: `src/snake_case({ProjectName})/health.py` and `tests/integration/test_health.py`, both from `.build-kit/CLAUDE.md` → *Supervising projections* → *The `/livez` and `/readyz` routes*, with the router included **last** in `create_app()`. If an earlier slice already did, leave them as they are. Then regenerate `docs/openapi.json` (*The OpenAPI spec is the source of truth*).
 

@@ -175,6 +175,8 @@ Pick the tag values from the query arguments — never invent them, never derive
 | Two entities together (rare) | `[f"user:{user_id}", f"orga:{orga_id}"]` |
 | **Truly global** (system-wide dashboard, singleton config) | `[]` — and justify it in the docstring |
 
+**A view with `tags=[]` reads by event type alone, and UmaDB indexes tags, not types.** Such a read scans the whole store, so it slows down as the store grows: at a million events, a type-only read of about 1,300 events took 1.6 s, where a tagged read takes under a millisecond. Small stores don't notice, and the fix belongs in UmaDB, so build the view as usual and say in its docstring that it reads by type alone.
+
 Whatever you pick must satisfy the **Selector tags ⊆ trigger tags** rule in `.build-kit/CLAUDE.md` — check the emitting slice's `trigger_event(..., tags=...)` call, not just the slice.json.
 
 ---
