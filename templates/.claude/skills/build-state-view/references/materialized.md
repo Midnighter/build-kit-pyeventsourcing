@@ -610,6 +610,12 @@ Notes on the template:
   raises `AttributeError` at request time (see `.build-kit/CLAUDE.md` → *Application
   wiring*). Step 6 needs no `dependency_overrides` for the view: it runs against
   the real app, whose lifespan populates this key.
+- **This view can answer 425 to a position it will only reach later.** Its
+  processor records positions only for the events in `topics`, so a requested
+  position whose last event is of another type waits for the next event the view
+  reads. The kit accepts this (`.build-kit/CLAUDE.md` -> *View positions*): a
+  client sends back its own command's position, whose events are usually the
+  ones this view reads. Say so in the route's docstring, and add no workaround.
 - **Read the position *before* `get_entries`, not after.** The processor runs
   concurrently with this handler, so reading it afterwards could report a
   position newer than the entries just returned — the client would then believe
